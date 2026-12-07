@@ -1022,6 +1022,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSView
     private let cpuSampler = CPUSampler()
     private let netSampler = NetSampler()
     private var timer: Timer?
+    /// 1.11.2: token beginActivity supaya App Nap tidak menunda timer indikator (lihat startTimer)
+    private var napActivity: NSObjectProtocol?
     private var tickCount = 0
     private var menuIsOpen = false
     /// Teks indikator terakhir yang digambar; sama → gambar NSImage lama dipakai lagi
@@ -1073,6 +1075,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSView
         _ = cpuSampler.sample()
         _ = netSampler.sample()
         tick()
+        // 1.11.2: aplikasi menu bar (LSUIElement) tanpa jendela terlihat dianggap "idle" oleh macOS
+        // sehingga kena App Nap: timer ditunda/digabung sampai belasan detik dan prosesnya diturunkan
+        // prioritasnya, justru paling parah saat sistem sibuk. Akibatnya angka di menu bar tertinggal
+        // dan baru "lompat" naik saat ikon diklik (aplikasi aktif → keluar dari App Nap).
+        // Opsi ini mencegah App Nap tanpa menahan Mac untuk tidur.
+        napActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep],
+            reason: "Indikator menu bar memperbarui metrik secara real-time"
+        )
         startTimer()
 
         LiveMetrics.shared.refreshHealth(force: true)
@@ -1156,7 +1167,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSView
         // klik ikon saat popover terbuka: popover sudah ditutup oleh klik itu sendiri → jangan buka lagi
         if Date().timeIntervalSince(popoverLastClose) < 0.3 { return }
         LiveMetrics.shared.focus = focus
-        tick()
+        // 1.11.2: tidak lagi memanggil tick() di sini. Sampel CPU saat klik hanya mencakup jeda
+        // sangat pendek sejak tick terakhir (ikut menghitung beban membuka popover itu sendiri),
+        // jadi angkanya melonjak sesaat. Timer kini tidak terkena App Nap, sehingga nilai terakhir
+        // paling lama berumur satu interval dan cukup dikirim ke popover.
         pushLive()
         // mo status cukup mahal: lewati bila skor kesehatan disembunyikan di Pengaturan > Popover
         if UserDefaults.standard.bool(forKey: PopoverPrefs.showHealth) {
@@ -1203,7 +1217,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSView
         let t = Timer(timeInterval: sec, repeats: true) { [weak self] _ in
             self?.tick()
         }
-        t.tolerance = sec * 0.2
+        // 1.11.2: toleransi diperkecil (dulu sec * 0.2) supaya jadwal update lebih tepat waktu
+        t.tolerance = min(sec * 0.05, 0.1)
         RunLoop.main.add(t, forMode: .common)
         timer = t
     }
