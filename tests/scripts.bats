@@ -87,6 +87,18 @@ EOF
     [ "$status" -eq 0 ]
 }
 
+@test "test.sh refuses a checkout under /private/tmp and says where to run it" {
+    local root
+    root=$(mktemp -d /private/tmp/mole-test-gate.XXXXXX)
+    mkdir -p "$root/scripts"
+    cp "$PROJECT_ROOT/scripts/test.sh" "$root/scripts/test.sh"
+    run /bin/bash "$root/scripts/test.sh"
+    rm -rf "$root" # SAFE: exact mktemp-created gate fixture under /private/tmp
+    [ "$status" -eq 2 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"under /private/tmp"* ]] || return 1
+    [[ "$output" == *"under your home directory"* ]]
+}
+
 @test "test.sh includes test lint step" {
     run /bin/bash -c "grep -q 'Test script lint' '$PROJECT_ROOT/scripts/test.sh'"
     [ "$status" -eq 0 ]
@@ -441,6 +453,13 @@ EOF
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
 }
 
+@test "release ledger check fails stale SYNC rows and only reports uncited fixes" {
+    command -v python3 > /dev/null 2>&1 || skip "python3 not available"
+    command -v git > /dev/null 2>&1 || skip "git not available"
+    run env PYTHONDONTWRITEBYTECODE=1 python3 "$PROJECT_ROOT/tests/release_ledger_check_test.py"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
 @test "Validation serial shard lists exactly the files test.sh runs sequentially" {
     command -v python3 > /dev/null 2>&1 || skip "python3 not available"
     run python3 - "$PROJECT_ROOT" <<'EOF'
@@ -535,11 +554,42 @@ SCRIPT
     done
 }
 
+@test "test runner schedules parallel Bats files largest-first without dropping any file" {
+    local lpt_script="$HOME/bats-lpt.sh"
+    python3 - "$PROJECT_ROOT/scripts/test.sh" "$lpt_script" <<'PYTHON'
+from pathlib import Path
+import sys
+source = Path(sys.argv[1]).read_text()
+start = '\n    # Longest-processing-time-first (LPT) scheduling for parallel Bats runs:'
+end = '\n    # Main run (parallel when bats_opts has --jobs, skipped if no files remain).'
+assert source.count(start) == source.count(end) == 1
+Path(sys.argv[2]).write_text(start + source.split(start, 1)[1].split(end, 1)[0])
+PYTHON
+    printf 'small\n' > "$HOME/a_small.bats"
+    printf 'medium content here\n' > "$HOME/m_medium.bats"
+    printf 'largest file content right here for LPT scheduling\n' > "$HOME/z_large.bats"
+
+    run env LPT_SCRIPT="$lpt_script" HOME="$HOME" /bin/bash --noprofile --norc <<'SCRIPT'
+set -euo pipefail
+bats_opts=(--jobs 4 --no-parallelize-within-files)
+set -- "$HOME/a_small.bats" "$HOME/m_medium.bats" "$HOME/z_large.bats"
+source "$LPT_SCRIPT"
+printf '%s\n' "$@"
+SCRIPT
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == "$HOME/z_large.bats"$'\n'"$HOME/m_medium.bats"$'\n'"$HOME/a_small.bats" ]] || { echo "$output"; return 1; }
+}
+
 @test "skill command audit rejects commands and flags the CLI does not have" {
     local audit="$PROJECT_ROOT/scripts/audit_skill_commands.py"
     local skill="$BATS_TEST_TMPDIR/skill"
     mkdir -p "$skill/references"
     cat > "$skill/SKILL.md" <<'EOF'
+---
+name: mole
+description: "Short."
+when_to_use: "short"
+---
 Run `mo clean --dry-run`, then `mo status --json`.
 EOF
     cat > "$skill/references/macos.md" <<'EOF'
@@ -574,6 +624,11 @@ EOF
     local copy="$BATS_TEST_TMPDIR/copy"
     mkdir -p "$skill/references"
     cat > "$skill/SKILL.md" <<'EOF'
+---
+name: mole
+description: "Short."
+when_to_use: "short"
+---
 Run `mo clean --dry-run`.
 EOF
     : > "$skill/references/macos.md"
@@ -590,10 +645,92 @@ EOF
     [[ "$output" == *"fix with: rm -rf $copy && cp -R $skill $copy"* ]] || { echo "$output"; return 1; }
 }
 
+@test "skill command audit rejects a description DeepSeek Harness would cut off" {
+    local audit="$PROJECT_ROOT/scripts/audit_skill_commands.py"
+    local skill="$BATS_TEST_TMPDIR/skill"
+    mkdir -p "$skill/references"
+    : > "$skill/references/macos.md"
+    : > "$skill/references/windows.md"
+    local long
+    long=$(printf 'x%.0s' {1..300})
+    local body="$BATS_TEST_TMPDIR/body.md"
+    cat > "$body" <<'EOF'
+Run `mo clean --dry-run`.
+EOF
+    { printf -- '---\nname: mole\ndescription: "%s"\nwhen_to_use: "%s"\n---\n' "$long" "$long"; cat "$body"; } > "$skill/SKILL.md"
+
+    run python3 "$audit" --skill-dir "$skill" --plugin-copy "$skill" --windows-ref refs/heads/mole-audit-missing-ref
+    [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"join to 611 characters, over 500"* ]] || { echo "$output"; return 1; }
+
+    { printf -- '---\nname: mole\ndescription: "%s"\nwhen_to_use: "short"\n---\n' "$long"; cat "$body"; } > "$skill/SKILL.md"
+    run python3 "$audit" --skill-dir "$skill" --plugin-copy "$skill" --windows-ref refs/heads/mole-audit-missing-ref
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "skill command audit requires a plugin version bump after a skill change" {
+    local repo="$BATS_TEST_TMPDIR/repo"
+    local manifest="$repo/plugins/mole/.claude-plugin/plugin.json"
+    local package="$repo/plugins/mole/package.json"
+    mkdir -p "$repo/skills/mole" "$repo/plugins/mole/.claude-plugin"
+    printf 'one\n' > "$repo/skills/mole/SKILL.md"
+    printf '{\n  "version": "0.1.0"\n}\n' > "$package"
+    cp "$package" "$manifest"
+    git -C "$repo" init -q
+    commit_all() {
+        git -C "$repo" add -A
+        git -C "$repo" -c user.name=t -c user.email=t@example.invalid commit -qm "$1"
+    }
+    audit_versions() {
+        run python3 - "$PROJECT_ROOT/scripts" "$repo" <<'PYTHON'
+import sys
+from pathlib import Path
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+from audit_skill_commands import version_problems
+problems = version_problems(Path(sys.argv[2]))
+print("\n".join(problems))
+sys.exit(1 if problems else 0)
+PYTHON
+    }
+
+    # Skill and version landing in one commit is a release, not drift.
+    commit_all "first"
+    audit_versions
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+
+    printf 'two\n' > "$repo/skills/mole/SKILL.md"
+    commit_all "skill only"
+    audit_versions
+    [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"without a plugin version bump"* ]] || { echo "$output"; return 1; }
+
+    # A manifest edit that leaves the version alone does not count as a bump.
+    printf '{\n  "version": "0.1.0",\n  "license": "GPL-3.0"\n}\n' > "$manifest"
+    commit_all "other manifest field"
+    audit_versions
+    [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+
+    printf '{\n  "version": "0.1.1",\n  "license": "GPL-3.0"\n}\n' > "$manifest"
+    audit_versions
+    [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"they must match"* ]] || { echo "$output"; return 1; }
+
+    printf '{\n  "version": "0.1.1"\n}\n' > "$package"
+    commit_all "bump"
+    audit_versions
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
 @test "CI checks the published skill against both CLIs" {
     run grep -F 'audit_skill_commands.py' "$PROJECT_ROOT/scripts/check.sh"
     [ "$status" -eq 0 ]
     run grep -F 'git fetch --no-tags --depth=1 origin windows' "$PROJECT_ROOT/.github/workflows/check.yml"
+    [ "$status" -eq 0 ]
+    run grep -E '^[[:space:]]+failures \+= version_problems\(PROJECT_ROOT\)$' "$PROJECT_ROOT/scripts/audit_skill_commands.py"
+    [ "$status" -eq 0 ]
+    # shellcheck disable=SC2016  # the literal workflow text, not an expansion here
+    run grep -F 'git fetch --no-tags --deepen=100 origin "$GITHUB_SHA"' "$PROJECT_ROOT/.github/workflows/check.yml"
     [ "$status" -eq 0 ]
 }
 

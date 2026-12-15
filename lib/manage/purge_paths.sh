@@ -20,14 +20,14 @@ ensure_config_template() {
     if [[ ! -f "$PURGE_PATHS_CONFIG" ]]; then
         if ! write_purge_config "# Mole Purge Paths - Directories to scan for project artifacts
 # Add one path per line (supports ~ for home directory)
-# Delete all paths or this file to use defaults
+# Delete all paths to use defaults
 #
 # Example:
 # ~/Documents/MyProjects
 # ~/Work/ClientA
 # ~/Work/ClientB
 "; then
-            echo -e "${YELLOW}${ICON_WARNING}${NC} Could not initialize ${PURGE_PATHS_CONFIG/#$HOME/~}" >&2
+            echo -e "${YELLOW}${ICON_WARNING}${NC} Could not initialize $(mole_tilde_path "$PURGE_PATHS_CONFIG")" >&2
         fi
     fi
 }
@@ -36,7 +36,8 @@ ensure_config_template() {
 manage_purge_paths() {
     ensure_config_template
 
-    local display_config="${PURGE_PATHS_CONFIG/#$HOME/~}"
+    local display_config
+    display_config=$(mole_tilde_path "$PURGE_PATHS_CONFIG")
 
     # Clear screen
     if [[ -t 1 ]]; then
@@ -54,7 +55,8 @@ manage_purge_paths() {
 
     if [[ ${#PURGE_SEARCH_PATHS[@]} -gt 0 ]]; then
         for path in "${PURGE_SEARCH_PATHS[@]}"; do
-            local display_path="${path/#$HOME/~}"
+            local display_path
+            display_path=$(mole_tilde_path "$path")
             if [[ -d "$path" ]]; then
                 echo -e "  ${GREEN}${ICON_SUCCESS}${NC} $display_path"
             else
@@ -82,9 +84,30 @@ manage_purge_paths() {
     fi
 
     echo ""
+    # With a custom config the defaults are not scanned, so a root a later
+    # version added (an agent's worktrees folder) stays unknown to the user.
+    # The list below is already here: a default that exists on this Mac and
+    # that no configured path equals or contains gets one quiet note, rather
+    # than a second block repeating the list.
     echo -e "${YELLOW}Default Paths:${NC}"
+    local resolved_default configured_path covered
     for path in "${DEFAULT_PURGE_SEARCH_PATHS[@]}"; do
-        echo -e "  ${GRAY}-${NC} ${path/#$HOME/~}"
+        covered=true
+        if [[ $custom_count -gt 0 && -d "$path" ]]; then
+            covered=false
+            resolved_default=$(mole_purge_resolve_path_case "$path")
+            for configured_path in "${PURGE_SEARCH_PATHS[@]+"${PURGE_SEARCH_PATHS[@]}"}"; do
+                if [[ "$resolved_default" == "$configured_path" || "$resolved_default" == "${configured_path%/}/"* ]]; then
+                    covered=true
+                    break
+                fi
+            done
+        fi
+        if [[ "$covered" == "true" ]]; then
+            echo -e "  ${GRAY}-${NC} $(mole_tilde_path "$path")"
+        else
+            echo -e "  ${GRAY}-${NC} $(mole_tilde_path "$path")${GRAY}, not in your config${NC}"
+        fi
     done
 
     echo ""
@@ -100,8 +123,13 @@ manage_purge_paths() {
     # Wait for user to read
     sleep 1
 
-    # Open editor
-    "$editor" "$PURGE_PATHS_CONFIG"
+    # Keep literal executable paths (including spaces) working. Otherwise,
+    # interpret the user's editor command while passing the config only as data.
+    if command -v "$editor" > /dev/null 2>&1; then
+        "$editor" "$PURGE_PATHS_CONFIG" || return $?
+    else
+        /bin/bash -c "$editor \"\$@\"" mole-editor "$PURGE_PATHS_CONFIG" || return $?
+    fi
 
     # Reload and show updated status
     load_purge_config

@@ -5,13 +5,20 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
+
+var readOSProductVersionFunc func() (string, error)
 
 // collectHardwareStatic runs the slow subprocess half of the hardware card.
 // collectFull schedules it inside its concurrent burst; finishHardware fills
 // the fields that depend on that burst's memory and disk results.
 func collectHardwareStatic() HardwareInfo {
+	return collectHardwareStaticWith(nil)
+}
+
+func collectHardwareStaticWith(dp *displaysProfilerReader) HardwareInfo {
 	if runtime.GOOS != "darwin" {
 		return HardwareInfo{
 			Model:       "Unknown",
@@ -21,52 +28,55 @@ func collectHardwareStatic() HardwareInfo {
 		}
 	}
 
+	// The three probes are independent, so they run at once; each keeps its
+	// own timeout and the card waits only for the slowest one.
+	var (
+		model, cpuModel, osVersion, refreshRate string
+		wg                                      sync.WaitGroup
+	)
+
 	// Model and CPU from system_profiler.
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
+	wg.Go(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		out, err := runCmd(ctx, "system_profiler", "SPHardwareDataType")
+		if err == nil {
+			model, cpuModel = parseHardwareModel(out)
+		}
+	})
 
-	var model, cpuModel, osVersion, refreshRate string
-
-	out, err := runCmd(ctx, "system_profiler", "SPHardwareDataType")
-	if err == nil {
-		for line := range strings.Lines(out) {
-			lower := strings.ToLower(strings.TrimSpace(line))
-			// Prefer "Model Name" over "Model Identifier".
-			if strings.Contains(lower, "model name:") {
-				parts := strings.Split(line, ":")
-				if len(parts) == 2 {
-					model = strings.TrimSpace(parts[1])
-				}
-			}
-			if strings.Contains(lower, "chip:") {
-				parts := strings.Split(line, ":")
-				if len(parts) == 2 {
-					cpuModel = strings.TrimSpace(parts[1])
-				}
-			}
-			if strings.Contains(lower, "processor name:") && cpuModel == "" {
-				parts := strings.Split(line, ":")
-				if len(parts) == 2 {
-					cpuModel = strings.TrimSpace(parts[1])
-				}
+	wg.Go(func() {
+		if readOSProductVersionFunc != nil {
+			if ver, err := readOSProductVersionFunc(); err == nil && strings.TrimSpace(ver) != "" {
+				osVersion = "macOS " + strings.TrimSpace(ver)
+				return
 			}
 		}
-	}
+		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+		defer cancel()
+		out, err := runCmd(ctx, "sw_vers", "-productVersion")
+		if err == nil {
+			osVersion = "macOS " + strings.TrimSpace(out)
+		}
+	})
 
-	ctx2, cancel2 := context.WithTimeout(context.Background(), 1*time.Second)
-	defer cancel2()
-	out2, err := runCmd(ctx2, "sw_vers", "-productVersion")
-	if err == nil {
-		osVersion = "macOS " + strings.TrimSpace(out2)
-	}
+	// Get refresh rate from display info (reuses the shared SPDisplaysDataType read when provided).
+	wg.Go(func() {
+		var out string
+		var err error
+		if dp != nil {
+			out, err = dp.read()
+		} else {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			out, err = runCmd(ctx, "system_profiler", "-detailLevel", "mini", "SPDisplaysDataType")
+		}
+		if err == nil {
+			refreshRate = parseRefreshRate(out)
+		}
+	})
 
-	// Get refresh rate from display info (use mini detail to keep it fast).
-	ctx3, cancel3 := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel3()
-	out3, err := runCmd(ctx3, "system_profiler", "-detailLevel", "mini", "SPDisplaysDataType")
-	if err == nil {
-		refreshRate = parseRefreshRate(out3)
-	}
+	wg.Wait()
 
 	return HardwareInfo{
 		Model:       model,
@@ -74,6 +84,34 @@ func collectHardwareStatic() HardwareInfo {
 		OSVersion:   osVersion,
 		RefreshRate: refreshRate,
 	}
+}
+
+// parseHardwareModel reads the model name and chip (or Intel processor name)
+// from `system_profiler SPHardwareDataType`.
+func parseHardwareModel(out string) (model, cpuModel string) {
+	for line := range strings.Lines(out) {
+		lower := strings.ToLower(strings.TrimSpace(line))
+		// Prefer "Model Name" over "Model Identifier".
+		if strings.Contains(lower, "model name:") {
+			parts := strings.Split(line, ":")
+			if len(parts) == 2 {
+				model = strings.TrimSpace(parts[1])
+			}
+		}
+		if strings.Contains(lower, "chip:") {
+			parts := strings.Split(line, ":")
+			if len(parts) == 2 {
+				cpuModel = strings.TrimSpace(parts[1])
+			}
+		}
+		if strings.Contains(lower, "processor name:") && cpuModel == "" {
+			parts := strings.Split(line, ":")
+			if len(parts) == 2 {
+				cpuModel = strings.TrimSpace(parts[1])
+			}
+		}
+	}
+	return model, cpuModel
 }
 
 func finishHardware(hw HardwareInfo, totalRAM uint64, disks []DiskStatus) HardwareInfo {
@@ -95,13 +133,14 @@ func parseRefreshRate(output string) string {
 		if strings.Contains(lower, "hz") {
 			fields := strings.Fields(lower)
 			for i, field := range fields {
-				if field == "hz" && i > 0 {
+				cleanField := strings.TrimRight(field, `",`)
+				if cleanField == "hz" && i > 0 {
 					if hz := parseInt(fields[i-1]); hz > maxHz && hz < 500 {
 						maxHz = hz
 					}
 					continue
 				}
-				if numStr, ok := strings.CutSuffix(field, "hz"); ok {
+				if numStr, ok := strings.CutSuffix(cleanField, "hz"); ok {
 					if numStr == "" && i > 0 {
 						numStr = fields[i-1]
 					}

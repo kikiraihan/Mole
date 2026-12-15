@@ -192,14 +192,17 @@ setup() {
 }
 
 @test "completion subcommand supports bash/zsh/fish" {
-	run "$PROJECT_ROOT/bin/completion.sh" bash
+	run "$PROJECT_ROOT/mole" completion bash
 	[ "$status" -eq 0 ]
+	[[ "$output" == *"_mole_completions"* ]] || return 1
 
-	run "$PROJECT_ROOT/bin/completion.sh" zsh
+	run "$PROJECT_ROOT/mole" completion zsh
 	[ "$status" -eq 0 ]
+	[[ "$output" == *"#compdef mole mo"* ]] || return 1
 
-	run "$PROJECT_ROOT/bin/completion.sh" fish
+	run "$PROJECT_ROOT/mole" completion fish
 	[ "$status" -eq 0 ]
+	[[ "$output" == *"__fish_mole_no_subcommand"* ]]
 }
 
 @test "completion fish includes explicit unattended purge consent" {
@@ -266,3 +269,130 @@ RC
 	[ ! -f "$HOME/.config/fish/completions/mo.fish" ]
 }
 
+@test "completion fish completes shell names only under completion subcommand" {
+	run "$PROJECT_ROOT/bin/completion.sh" fish
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+
+	local cmd shell_name expected
+	for cmd in mole mo; do
+		for shell_name in bash zsh fish; do
+			expected="complete -f -c $cmd -n \"__fish_seen_subcommand_from completion; and not __fish_seen_subcommand_from bash zsh fish\" -a $shell_name -d \"generate $shell_name completion\""
+			[[ "$output" == *"$expected"* ]] || return 1
+		done
+	done
+
+	! grep -qE 'complete .* -n .* -n ' <<< "$output" || return 1
+	[[ "$output" != *"__fish_see_subcommand_path"* ]]
+}
+
+@test "completion leaves the shell config unchanged when rewriting it fails" {
+    cat > "$HOME/expected-zshrc" <<'RC'
+export KEEP_FIRST=yes
+export KEEP_LAST=yes
+# Mole shell completion
+eval "$(mole completion zsh)"
+RC
+    cp "$HOME/expected-zshrc" "$HOME/.zshrc"
+    # A grep that stops after one line and fails, like a copy cut short by a
+    # full disk. Every other grep call goes to the real one.
+    mkdir -p "$HOME/failing-bin"
+    cat > "$HOME/failing-bin/grep" <<'SH'
+#!/bin/bash
+if [[ "${1:-}" == "-Ev" ]]; then
+    /usr/bin/head -n 1 "$3"
+    exit 2
+fi
+exec /usr/bin/grep "$@"
+SH
+    chmod +x "$HOME/failing-bin/grep"
+    run env SHELL=/bin/zsh PATH="$HOME/failing-bin:$PATH" "$PROJECT_ROOT/bin/completion.sh"
+    [ "$status" -ne 0 ] || { echo "$output"; return 1; }
+    cmp -s "$HOME/expected-zshrc" "$HOME/.zshrc" || { cat "$HOME/.zshrc"; return 1; }
+}
+
+@test "completion leaves the shell config unchanged when the temporary file cannot be written" {
+    cat > "$HOME/expected-zshrc" <<'RC'
+export KEEP_FIRST=yes
+# Mole shell completion
+eval "$(mole completion zsh)"
+RC
+    cp "$HOME/expected-zshrc" "$HOME/.zshrc"
+    # The redirect then fails with status 1, the same status as a grep that kept no line.
+    mkdir -p "$HOME/readonly-bin"
+    cat > "$HOME/readonly-bin/mktemp" <<'SH'
+#!/bin/bash
+file=$(/usr/bin/mktemp "$@") || exit
+[[ "$file" != */.mole-completion.* ]] || chmod 400 "$file"
+printf '%s\n' "$file"
+SH
+    chmod +x "$HOME/readonly-bin/mktemp"
+    run env SHELL=/bin/zsh PATH="$HOME/readonly-bin:$PATH" "$PROJECT_ROOT/bin/completion.sh"
+    [ "$status" -ne 0 ] || { echo "$output"; return 1; }
+    cmp -s "$HOME/expected-zshrc" "$HOME/.zshrc" || { cat "$HOME/.zshrc"; return 1; }
+}
+
+@test "completion keeps the shell config when noclobber is inherited" {
+    # shellcheck disable=SC2016 # Literal shell configuration, not execution.
+    printf '%s\n' 'export KEEP_FIRST=yes' 'export KEEP_LAST=yes' '# Mole shell completion' 'eval "$(mole completion zsh)"' > "$HOME/.zshrc"
+    run env SHELL=/bin/zsh SHELLOPTS=noclobber "$PROJECT_ROOT/bin/completion.sh"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    grep -Fxq 'export KEEP_FIRST=yes' "$HOME/.zshrc" || { cat "$HOME/.zshrc"; return 1; }
+    grep -Fxq 'export KEEP_LAST=yes' "$HOME/.zshrc" || { cat "$HOME/.zshrc"; return 1; }
+    # shellcheck disable=SC2016 # Assert literal shell configuration.
+    grep -Fxq 'if output="$(mole completion zsh 2>/dev/null)"; then eval "$output"; fi' "$HOME/.zshrc"
+}
+
+@test "completion fish updates existing completion files when noclobber is inherited" {
+    local fish_dir="$HOME/.config/fish/completions"
+    mkdir -p "$fish_dir"
+    printf 'stale mole completion\n' > "$fish_dir/mole.fish"
+    printf 'stale mo completion\n' > "$fish_dir/mo.fish"
+
+    run env SHELL=/bin/fish SHELLOPTS=noclobber "$PROJECT_ROOT/bin/completion.sh"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    grep -Fq '# Completions for mole' "$fish_dir/mole.fish" || { cat "$fish_dir/mole.fish"; return 1; }
+    grep -Fxq "source $fish_dir/mole.fish" "$fish_dir/mo.fish" || { cat "$fish_dir/mo.fish"; return 1; }
+}
+
+@test "bash analyze completion suggests literal paths after the terminator" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" \
+        /bin/bash --noprofile --norc << 'INNER'
+set -e
+cd "$HOME"
+mkdir './--json folder'
+eval "$("$PROJECT_ROOT/bin/completion.sh" bash)"
+
+COMP_WORDS=(mo analyze --j)
+COMP_CWORD=2
+_mole_completions
+[[ ${#COMPREPLY[@]} -eq 1 && "${COMPREPLY[0]}" == "--json" ]] || exit 1
+
+COMP_WORDS=(mo analyse --json -- --j)
+COMP_CWORD=4
+_mole_completions
+printf 'completion=<%s>\n' "${COMPREPLY[@]}"
+[[ ${#COMPREPLY[@]} -eq 1 && "${COMPREPLY[0]}" == '--json\ folder' ]] || exit 1
+
+COMP_WORDS=(mo history -- --j)
+COMP_CWORD=3
+_mole_completions
+[[ ${#COMPREPLY[@]} -eq 0 ]]
+INNER
+    [ "$status" -eq 0 ]
+}
+
+@test "zsh analyze completion suggests literal paths after the terminator" {
+    run python3 "$PROJECT_ROOT/tests/zsh_completion_pty.py"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "completion accepts its shell operand after the terminator and rejects a flag-shaped operand" {
+    run "$PROJECT_ROOT/mole" completion -- bash
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"_mole_completions"* ]] || return 1
+
+    run "$PROJECT_ROOT/mole" completion bash -- --dry-run
+    [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"Usage: mo completion"* ]] || return 1
+    [[ "$output" != *"_mole_completions"* ]]
+}

@@ -204,6 +204,24 @@ find lib -name "*.sh" | while read -r script; do
 done
 echo -e "${GREEN}${ICON_SUCCESS} Syntax check passed${NC}\n"
 
+# /bin/bash 3.2 leaves $'\u200d' as the six characters \u200d, so a code point
+# written that way never matches anything (get_display_width carried a dead
+# ZWJ adjustment this way). Write the UTF-8 bytes instead: $'\xe2\x80\x8d'.
+unicode_escape_files=(mole install.sh bin/*.sh lib/*/*.sh scripts/*.sh)
+while IFS= read -r test_file; do unicode_escape_files+=("$test_file"); done < <(find tests -type f \( -name '*.bats' -o -name '*.bash' -o -name '*.sh' \))
+unicode_escape_status=0
+unicode_escape_hits=$(grep -nE "\\\$'(\\\\[^uU]|[^'\\\\])*\\\\[uU][0-9A-Fa-f]" "${unicode_escape_files[@]}") || unicode_escape_status=$?
+if ((unicode_escape_status > 1)); then
+    echo -e "${RED}${ICON_ERROR} The \$'\\u' escape scan could not read its files${NC}\n"
+    exit 1
+fi
+unicode_escape_hits=$(printf '%s\n' "$unicode_escape_hits" | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' || true)
+if [[ -n "$unicode_escape_hits" ]]; then
+    printf '%s\n' "$unicode_escape_hits"
+    echo -e "${RED}${ICON_ERROR} \$'\\u' escapes stay literal in /bin/bash 3.2; use \\x byte escapes${NC}\n"
+    exit 1
+fi
+
 # Same body, different name. Grep cannot see this class once the variables have
 # been renamed, and review reads the copies as separate helpers, so it needs a
 # gate rather than a habit. Run with --list to inspect every group.
@@ -247,6 +265,27 @@ fi
 printf '%s\n' "$timeout_status_output"
 echo -e "${GREEN}${ICON_SUCCESS} Timeout status check passed${NC}\n"
 
+# Patterns the rules ban (plutil -p parsing, running the /usr/bin/git shim,
+# localized README code lines); the self-test proves each pattern still bites.
+if ! source_bans_output=$(python3 "$SCRIPT_DIR/check_source_bans.py" --self-test 2>&1 &&
+    python3 "$SCRIPT_DIR/check_source_bans.py" 2>&1); then
+    printf '%s\n' "$source_bans_output"
+    echo -e "${RED}${ICON_ERROR} Source ban check failed, see the lines above${NC}\n"
+    exit 1
+fi
+printf '%s\n' "$source_bans_output"
+echo -e "${GREEN}${ICON_SUCCESS} Source ban check passed${NC}\n"
+
+# AGENTS.md and .claude/rules stay under the size Claude Code injects, every
+# rule's paths match a tracked file, and every Codex skill link resolves.
+if ! guidance_output=$(python3 "$SCRIPT_DIR/check_guidance_budget.py" 2>&1); then
+    printf '%s\n' "$guidance_output"
+    echo -e "${RED}${ICON_ERROR} Agent guidance budget or routing check failed${NC}\n"
+    exit 1
+fi
+printf '%s\n' "$guidance_output"
+echo -e "${GREEN}${ICON_SUCCESS} Agent guidance check passed${NC}\n"
+
 # The published agent skill names commands and flags for both CLIs; a stale one
 # sends other people's agents into rejected commands. CI fetches the windows
 # branch and sets MOLE_SKILL_AUDIT_REQUIRE_WINDOWS so that side cannot be skipped.
@@ -254,7 +293,7 @@ skill_audit_args=()
 [[ "${MOLE_SKILL_AUDIT_REQUIRE_WINDOWS:-0}" == "1" ]] && skill_audit_args+=(--require-windows)
 if ! skill_audit_output=$(python3 "$SCRIPT_DIR/audit_skill_commands.py" "${skill_audit_args[@]+"${skill_audit_args[@]}"}" 2>&1); then
     printf '%s\n' "$skill_audit_output"
-    echo -e "${RED}${ICON_ERROR} The agent skill names commands or flags the CLI does not have${NC}\n"
+    echo -e "${RED}${ICON_ERROR} The published agent skill failed its audit, see the lines above${NC}\n"
     exit 1
 fi
 printf '%s\n' "$skill_audit_output"

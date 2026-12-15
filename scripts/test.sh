@@ -10,6 +10,16 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 cd "$PROJECT_ROOT"
 
+# A checkout under /private/tmp places test homes inside macOS's system temp
+# root, triggering path/ancestor safety guards on unchanged main.
+case "$(pwd -P)/" in
+    /private/tmp/*)
+        echo "scripts/test.sh: cannot run tests from a checkout under /private/tmp (macOS temp-root safety guards reject test homes there)." >&2
+        echo "Run the suite from a checkout under your home directory (e.g. ~/... or a worktree inside your main clone)." >&2
+        exit 2
+        ;;
+esac
+
 # Sweep orphaned per-test HOME dirs left behind by killed bats runs.
 # Normal teardown removes them; this only catches the ones that escaped.
 # 60-minute threshold avoids racing with a long-running test in progress.
@@ -334,6 +344,26 @@ if command -v bats > /dev/null 2>&1 && [ -d "tests" ]; then
 
     # Accumulate pass/fail across all bats invocations.
     _unit_rc=0
+
+    # Longest-processing-time-first (LPT) scheduling for parallel Bats runs:
+    # alphabetical order starts the largest suites (purge.bats, uninstall*.bats)
+    # near the end and strands workers idle during the tail. Sorting by file
+    # size descending launches the heaviest files first and lets small files
+    # backfill the remaining slots without changing coverage or file selection.
+    if [[ ${#bats_opts[@]} -gt 0 && $# -gt 1 ]]; then
+        _lpt_files=()
+        while IFS= read -r _f; do
+            [[ -n "$_f" ]] && _lpt_files+=("$_f")
+        done < <(
+            for _f in "$@"; do
+                printf '%s\t%s\n' "$(wc -c < "$_f" | tr -d ' ')" "$_f"
+            done | sort -t $'\t' -k1,1nr -k2,2 | cut -f2-
+        )
+        if [[ ${#_lpt_files[@]} -eq $# ]]; then
+            set -- "${_lpt_files[@]}"
+        fi
+        unset _lpt_files _f
+    fi
 
     # Main run (parallel when bats_opts has --jobs, skipped if no files remain).
     if [[ $# -gt 0 ]]; then

@@ -109,8 +109,7 @@ _update_lock_path_has_unsafe_ancestor() {
             (((8#$mode & 0002) == 0)) || return 0
         fi
         acl_listing=$(/bin/ls -lde "$probe" 2> /dev/null) || return 0
-        if printf '%s\n' "$acl_listing" |
-            /usr/bin/grep -Eq '^[[:space:]]+[0-9]+:.*[[:space:]]allow[[:space:]]'; then
+        if /usr/bin/grep -Eq '^[[:space:]]+[0-9]+:.*[[:space:]]allow[[:space:]]' <<< "$acl_listing"; then
             return 0
         fi
         [[ "$probe" == "/" ]] && break
@@ -147,7 +146,7 @@ _update_lock_prepare_dir() {
         /bin/chmod -N "$lock_dir" 2> /dev/null || return 1
         acl_listing=$(/bin/ls -lde "$lock_dir" 2> /dev/null) || return 1
     fi
-    if printf '%s\n' "$acl_listing" | /usr/bin/grep -Eq '^[[:space:]]+[0-9]+:'; then
+    if /usr/bin/grep -Eq '^[[:space:]]+[0-9]+:' <<< "$acl_listing"; then
         return 1
     fi
     if [[ "$use_sudo" == "true" ]]; then
@@ -856,8 +855,9 @@ get_latest_commit_from_github() {
         response=$(wget --timeout="${MOLE_LOOKUP_MAX_TIME:-3}" --tries=1 -qO- \
             "https://api.github.com/repos/tw93/mole/commits/main" 2> /dev/null || true)
     fi
-    sha=$(printf '%s\n' "$response" |
-        grep '"sha"[[:space:]]*:[[:space:]]*"[0-9a-f]\{40\}"' | head -1 | sed -E 's/.*"sha"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/') || sha=""
+    # Read the whole response: head can SIGPIPE a large commit's file list,
+    # causing pipefail to discard a valid SHA before the fallback decision.
+    sha=$(/usr/bin/plutil -extract sha raw -o - - <<< "$response" 2> /dev/null) || sha=""
     if [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
         printf '%s\n' "$sha"
         return 0
@@ -1033,9 +1033,14 @@ run_mole_command() {
     fi
     for arg in "$@"; do
         case "$arg" in
+            --) break ;;
             --json | -json | --json=* | -json=* | --ndjson | --watch | -watch | --watch=* | -watch=* | --help | -h | --version | -V | --list | --list=*) exec "$@" ;;
         esac
     done
+    # OSC 7501 (#2072): name Mole to the terminal for the whole interactive run.
+    # A terminal drops a working record when the process exits, so no clear;
+    # clean then reports its own finer states.
+    mole_report_program_status working
     # Without perl, or with a target bash cannot launch (missing, not
     # executable, or a #! line naming a missing interpreter), run the plain
     # exec: bash then prints its own error and returns its own status, exactly
@@ -1488,7 +1493,7 @@ update_mole() (
             printf '%s\n' "$filtered_output"
         fi
 
-        if ! printf '%s\n' "$output" | grep -Eq "Updated to latest version|Already on latest version"; then
+        if ! grep -Eq "Updated to latest version|Already on latest version" <<< "$output"; then
             local new_version
             new_version=$(printf '%s\n' "$output" | sed -n 's/.*-> \([^[:space:]]\{1,\}\).*/\1/p' | head -1)
             if [[ -z "$new_version" ]]; then
@@ -1506,7 +1511,7 @@ update_mole() (
             [[ "$nightly_update" == "true" ]] || mole_print_release_highlights "${new_version:-}"
         else
             printf '\n'
-            if printf '%s\n' "$output" | grep -q "Updated to latest version"; then
+            if grep -q "Updated to latest version" <<< "$output"; then
                 log_operation "update" "REBUILT" "${mole_path:-mole}" "updated to ${fallback_version:-unknown}"
                 [[ "$nightly_update" == "true" ]] || mole_print_release_highlights "${fallback_version:-}"
             fi

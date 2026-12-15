@@ -481,6 +481,46 @@ EOF
 	[[ "$output" == *"calls=1"* ]] || return 1
 }
 
+@test "fix_broken_preferences binary-splits failing batches and excludes com.apple plists in find" {
+	local test_home="$HOME/fixprefs-split"
+	run env HOME="$test_home" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/optimize/maintenance.sh"
+
+prefs="$HOME/Library/Preferences"
+mkdir -p "$prefs"
+for i in 1 2 3 4 5 6 7 8 9 10; do
+    printf '<?xml version="1.0"?><plist version="1.0"><dict/></plist>' > "$prefs/com.example.ok${i}.plist"
+done
+printf '<?xml version="1.0"?><plist version="1.0"><dict/></plist>' > "$prefs/com.apple.Finder.plist"
+printf 'not valid xml' > "$prefs/com.example.broken.plist"
+
+CALL_LOG="$HOME/split-calls.log"
+_mole_plutil_lint() {
+    printf 'lint:%d\n' "$#" >> "$CALL_LOG"
+    [[ "$*" != *"com.apple.Finder.plist"* ]] || exit 1
+    /usr/bin/plutil -lint "$@"
+}
+safe_remove() { mv "$1" "$1.removed"; printf '%s\n' "${1##*/}" >> "$HOME/removed.log"; }
+
+count=$(fix_broken_preferences)
+printf 'COUNT=%s\n' "$count"
+printf 'REMOVED=%s\n' "$(cat "$HOME/removed.log")"
+printf 'CALLS=%s\n' "$(wc -l < "$CALL_LOG" | tr -d ' ')"
+EOF
+
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == *"REMOVED=com.example.broken.plist"* ]] || return 1
+	[[ "$output" == *"COUNT=1"* ]] || return 1
+	local calls
+	calls=$(printf '%s\n' "$output" | awk -F= '/^CALLS=/{print $2}')
+	[ "$calls" -le 9 ] || return 1
+	[ ! -e "$test_home/Library/Preferences/com.example.broken.plist" ]
+	[ -e "$test_home/Library/Preferences/com.apple.Finder.plist" ]
+}
+
+
 @test "opt_fix_broken_configs reports partial results when scan hits its time budget" {
 	local test_home="$HOME/fixprefs-budget"
 	run env HOME="$test_home" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TIMEOUT_HINT_SCAN_SEC=0 /bin/bash --noprofile --norc <<'EOF'
@@ -501,6 +541,41 @@ EOF
 	[ "$status" -eq 0 ]
 	[[ "$output" == *"Preference scan hit its time budget"* ]] || return 1
 	[[ "$output" != *"All preference files valid"* ]] || return 1
+}
+
+@test "fix_broken_preferences budget covers candidate collection" {
+	local test_home="$HOME/fixprefs-collect-budget"
+	local shim_dir="$HOME/fixprefs-collect-bin"
+	mkdir -p "$test_home/Library/Preferences" "$shim_dir"
+	touch "$test_home/Library/Preferences/com.example.first.plist" \
+		"$test_home/Library/Preferences/com.example.second.plist"
+	# A Preferences dir with 515k plists took 314s to list before the first
+	# lint batch, and the budget was only checked between batches.
+	cat > "$shim_dir/find" <<'SHIM'
+#!/bin/bash
+printf '%s\n' "$HOME/Library/Preferences/com.example.first.plist"
+sleep 3
+printf '%s\n' "$HOME/Library/Preferences/com.example.second.plist"
+SHIM
+	chmod +x "$shim_dir/find"
+
+	run env HOME="$test_home" PROJECT_ROOT="$PROJECT_ROOT" PATH="$shim_dir:$PATH" \
+		MOLE_TIMEOUT_HINT_SCAN_SEC=1 /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/optimize/maintenance.sh"
+source "$PROJECT_ROOT/lib/optimize/tasks.sh"
+
+_mole_plutil_lint() { echo "UNEXPECTED_LINT"; return 1; }
+safe_remove() { echo "UNEXPECTED_REMOVE:$1"; }
+
+execute_optimization fix_broken_configs
+EOF
+
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == *"Preference scan hit its time budget"* ]] || { echo "$output"; return 1; }
+	[[ "$output" != *"UNEXPECTED_LINT"* ]] || { echo "$output"; return 1; }
+	[[ "$output" != *"UNEXPECTED_REMOVE"* ]]
 }
 
 @test "opt_cache_refresh reuses measured cache sizes for deletion" {
@@ -1017,7 +1092,7 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/optimize/tasks.sh"
-PLIST="$HOME/Library/Preferences/com.apple.spotlight.plist"
+PLIST="$HOME/Library/Preferences/com.apple.Spotlight.plist"
 mkdir -p "$(dirname "$PLIST")"
 rm -f "$PLIST"
 /usr/libexec/PlistBuddy \
@@ -1054,7 +1129,7 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/optimize/tasks.sh"
-PLIST="$HOME/Library/Preferences/com.apple.spotlight.plist"
+PLIST="$HOME/Library/Preferences/com.apple.Spotlight.plist"
 mkdir -p "$(dirname "$PLIST")"
 rm -f "$PLIST"
 /usr/libexec/PlistBuddy \
@@ -1094,7 +1169,7 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/optimize/tasks.sh"
-PLIST="$HOME/Library/Preferences/com.apple.spotlight.plist"
+PLIST="$HOME/Library/Preferences/com.apple.Spotlight.plist"
 mkdir -p "$(dirname "$PLIST")"
 rm -f "$PLIST"
 /usr/libexec/PlistBuddy \
@@ -1123,7 +1198,7 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/optimize/tasks.sh"
-PLIST="$HOME/Library/Preferences/com.apple.spotlight.plist"
+PLIST="$HOME/Library/Preferences/com.apple.Spotlight.plist"
 mkdir -p "$(dirname "$PLIST")"
 rm -f "$PLIST"
 /usr/libexec/PlistBuddy \
@@ -1152,7 +1227,7 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/optimize/tasks.sh"
-PLIST="$HOME/Library/Preferences/com.apple.spotlight.plist"
+PLIST="$HOME/Library/Preferences/com.apple.Spotlight.plist"
 mkdir -p "$(dirname "$PLIST")"
 rm -f "$PLIST"
 /usr/libexec/PlistBuddy \
@@ -1182,7 +1257,7 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/optimize/tasks.sh"
-PLIST="$HOME/Library/Preferences/com.apple.spotlight.plist"
+PLIST="$HOME/Library/Preferences/com.apple.Spotlight.plist"
 mkdir -p "${PLIST%/*}"
 printf '%s' '<plist version="1.0"><dict><key>EnabledPreferenceRules</key><array><string>com.missing.App</string><string>com.apple.Safari</string></array></dict></plist>' > "$PLIST"
 defaults() { case "$1" in read) return 0;; *) echo "UNEXPECTED_WRITE $*";; esac; }
@@ -1207,7 +1282,7 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/optimize/tasks.sh"
-PLIST="$HOME/Library/Preferences/com.apple.spotlight.plist"
+PLIST="$HOME/Library/Preferences/com.apple.Spotlight.plist"
 mkdir -p "${PLIST%/*}"
 printf '%s' '<plist version="1.0"><dict><key>EnabledPreferenceRules</key><array><string>com.missing.App</string><dict><key>protected</key><true/></dict></array></dict></plist>' > "$PLIST"
 defaults() { case "$1" in read) return 0;; *) echo "UNEXPECTED_WRITE $*";; esac; }
@@ -1216,6 +1291,40 @@ execute_optimization spotlight_orphan_rules_cleanup
 EOF
     [ "$status" -eq 0 ]
     [[ "$output" != *"UNEXPECTED_WRITE"* ]] || return 1
+}
+
+@test "Spotlight rules are read and written in the domain Spotlight itself uses" {
+	# cfprefsd keys domains by exact string: while Spotlight holds
+	# com.apple.Spotlight, com.apple.spotlight reads no rules and a write to it
+	# never reaches Spotlight, even on a case-insensitive volume.
+	for keep in some none; do
+		run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" KEEP="$keep" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/optimize/tasks.sh"
+PLIST="$HOME/Library/Preferences/com.apple.Spotlight.plist"
+mkdir -p "${PLIST%/*}"
+rm -f "$PLIST"
+/usr/libexec/PlistBuddy -c "Add :EnabledPreferenceRules array" "$PLIST" >/dev/null 2>&1
+[[ "$KEEP" == none ]] || /usr/libexec/PlistBuddy -c "Add :EnabledPreferenceRules:0 string System.iphoneApps" "$PLIST" >/dev/null 2>&1
+/usr/libexec/PlistBuddy -c "Add :EnabledPreferenceRules: string com.gone.App" "$PLIST" >/dev/null 2>&1
+: > "$HOME/defaults-calls"
+# Recorded in a file: the read's output goes to /dev/null.
+defaults() { echo "DEFAULTS_DOMAIN: $1 $2" >> "$HOME/defaults-calls"; }
+bundle_has_installed_app() { return 1; }
+execute_optimization spotlight_orphan_rules_cleanup
+cat "$HOME/defaults-calls"
+EOF
+		[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+		[[ "$output" == *"Removed 1 orphan"* ]] || { echo "$output"; return 1; }
+		[[ "$output" == *"DEFAULTS_DOMAIN: read com.apple.Spotlight"* ]] || { echo "$output"; return 1; }
+		if [[ "$keep" == none ]]; then
+			[[ "$output" == *"DEFAULTS_DOMAIN: delete com.apple.Spotlight"* ]] || { echo "$output"; return 1; }
+		else
+			[[ "$output" == *"DEFAULTS_DOMAIN: write com.apple.Spotlight"* ]] || { echo "$output"; return 1; }
+		fi
+		[[ "$output" != *"com.apple.spotlight"* ]] || { echo "$output"; return 1; }
+	done
 }
 
 @test "opt_spotlight_index_optimize reports optimal when probes are fast" {
@@ -1635,9 +1744,6 @@ EOF
 	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" \
 		MOLE_OPTIMIZE_PS_SAMPLE_1=$'120 /Applications/AliEntSafe.app/Contents/Services/CloudShell.app/Contents/MacOS/CloudShell --type=event-capture\n35 /usr/libexec/syspolicyd\n20 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer' \
 		MOLE_OPTIMIZE_PS_SAMPLE_2=$'140 /Applications/AliEntSafe.app/Contents/Services/CloudShell.app/Contents/MacOS/CloudShell --type=event-processor\n30 /usr/libexec/syspolicyd\n18 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer' \
-		MOLE_OPTIMIZE_SWAPUSAGE='total = 8192.00M  used = 100.00M  free = 8092.00M' \
-		MOLE_OPTIMIZE_MEM_FREE_SAMPLE=70 \
-		MOLE_OPTIMIZE_RSS_SAMPLE=$'1000 Finder' \
 		MOLE_OPTIMIZE_VM_SAMPLE=$'1000 Finder' \
 		MOLE_OPTIMIZE_PROCTIME_SAMPLE=$'1 00:01 05:00 quietd' \
 		/bin/bash --noprofile --norc <<'EOF'
@@ -1653,13 +1759,32 @@ EOF
 	[[ "$output" == *"Mole will not terminate enterprise security processes"* ]]
 }
 
+@test "run_optimize_diagnostics never headlines WindowServer" {
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" \
+		MOLE_OPTIMIZE_PS_SAMPLE_1=$'40 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer\n35 /usr/libexec/syspolicyd' \
+		MOLE_OPTIMIZE_PS_SAMPLE_2=$'38 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer\n30 /usr/libexec/syspolicyd' \
+		MOLE_OPTIMIZE_VM_SAMPLE=$'1000 Finder' \
+		MOLE_OPTIMIZE_PROCTIME_SAMPLE=$'1 00:01 05:00 quietd' \
+		MOLE_OPTIMIZE_SPCTL_STATUS='assessments enabled' \
+		MOLE_OPTIMIZE_HDIUTIL_INFO='' \
+		/bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/optimize/diagnostics.sh"
+is_path_whitelisted() { return 1; }
+run_optimize_diagnostics
+EOF
+
+	[ "$status" -eq 0 ]
+	# WindowServer is busy because something else is; it is never reported.
+	[[ "$output" != *"WindowServer"* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"Likely bottleneck: syspolicyd · ~32.5% CPU"* ]]
+}
+
 @test "run_optimize_diagnostics treats CoreSimulator images as informational for syspolicyd" {
 	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" \
 		MOLE_OPTIMIZE_PS_SAMPLE_1=$'55 /usr/libexec/syspolicyd\n12 /usr/libexec/diskimagesiod' \
 		MOLE_OPTIMIZE_PS_SAMPLE_2=$'60 /usr/libexec/syspolicyd\n10 /Library/Developer/PrivateFrameworks/CoreSimulator.framework/Resources/bin/simdiskimaged' \
-		MOLE_OPTIMIZE_SWAPUSAGE='total = 8192.00M  used = 100.00M  free = 8092.00M' \
-		MOLE_OPTIMIZE_MEM_FREE_SAMPLE=70 \
-		MOLE_OPTIMIZE_RSS_SAMPLE=$'1000 Finder' \
 		MOLE_OPTIMIZE_VM_SAMPLE=$'1000 Finder' \
 		MOLE_OPTIMIZE_PROCTIME_SAMPLE=$'1 00:01 05:00 quietd' \
 		MOLE_OPTIMIZE_SPCTL_STATUS="assessments enabled" \
@@ -1683,9 +1808,6 @@ EOF
 	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" \
 		MOLE_OPTIMIZE_PS_SAMPLE_1=$'180 /Applications/AliEntSafe.app/Contents/Services/CloudShell.app/Contents/MacOS/CloudShell --type=event-capture' \
 		MOLE_OPTIMIZE_PS_SAMPLE_2=$'5 /Applications/AliEntSafe.app/Contents/Services/CloudShell.app/Contents/MacOS/CloudShell --type=event-capture' \
-		MOLE_OPTIMIZE_SWAPUSAGE='total = 8192.00M  used = 100.00M  free = 8092.00M' \
-		MOLE_OPTIMIZE_MEM_FREE_SAMPLE=70 \
-		MOLE_OPTIMIZE_RSS_SAMPLE=$'1000 Finder' \
 		MOLE_OPTIMIZE_VM_SAMPLE=$'1000 Finder' \
 		MOLE_OPTIMIZE_PROCTIME_SAMPLE=$'1 00:01 05:00 quietd' \
 		/bin/bash --noprofile --norc <<'EOF'
@@ -1704,9 +1826,6 @@ EOF
 	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_DRY_RUN=1 \
 		MOLE_OPTIMIZE_PS_SAMPLE_1=$'55 /usr/libexec/syspolicyd' \
 		MOLE_OPTIMIZE_PS_SAMPLE_2=$'60 /usr/libexec/syspolicyd' \
-		MOLE_OPTIMIZE_SWAPUSAGE='total = 8192.00M  used = 100.00M  free = 8092.00M' \
-		MOLE_OPTIMIZE_MEM_FREE_SAMPLE=70 \
-		MOLE_OPTIMIZE_RSS_SAMPLE=$'1000 Finder' \
 		MOLE_OPTIMIZE_VM_SAMPLE=$'1000 Finder' \
 		MOLE_OPTIMIZE_PROCTIME_SAMPLE=$'1 00:01 05:00 quietd' \
 		MOLE_OPTIMIZE_SPCTL_STATUS="assessments enabled" \
@@ -1731,9 +1850,6 @@ EOF
 	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_DRY_RUN=1 \
 		MOLE_OPTIMIZE_PS_SAMPLE_1=$'1 /usr/sbin/distnoted' \
 		MOLE_OPTIMIZE_PS_SAMPLE_2=$'1 /usr/sbin/distnoted' \
-		MOLE_OPTIMIZE_SWAPUSAGE='total = 8192.00M  used = 100.00M  free = 8092.00M' \
-		MOLE_OPTIMIZE_MEM_FREE_SAMPLE=70 \
-		MOLE_OPTIMIZE_RSS_SAMPLE=$'1000 Finder' \
 		MOLE_OPTIMIZE_VM_SAMPLE=$'1000 Finder' \
 		MOLE_OPTIMIZE_PROCTIME_SAMPLE=$'1 00:01 05:00 quietd' \
 		MOLE_OPTIMIZE_HDIUTIL_INFO=$'================================================\nimage-path      : /Users/test/Downloads/TestInstaller.dmg\n/dev/disk14s1\t/Volumes/Test Installer\n' \
@@ -1756,9 +1872,6 @@ EOF
 	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_DRY_RUN=1 \
 		MOLE_OPTIMIZE_PS_SAMPLE_1=$'55 /usr/libexec/syspolicyd' \
 		MOLE_OPTIMIZE_PS_SAMPLE_2=$'60 /usr/libexec/syspolicyd' \
-		MOLE_OPTIMIZE_SWAPUSAGE='total = 8192.00M  used = 100.00M  free = 8092.00M' \
-		MOLE_OPTIMIZE_MEM_FREE_SAMPLE=70 \
-		MOLE_OPTIMIZE_RSS_SAMPLE=$'1000 Finder' \
 		MOLE_OPTIMIZE_VM_SAMPLE=$'1000 Finder' \
 		MOLE_OPTIMIZE_PROCTIME_SAMPLE=$'1 00:01 05:00 quietd' \
 		MOLE_OPTIMIZE_SPCTL_STATUS="assessments enabled" \
@@ -1790,9 +1903,6 @@ EOF
 	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_DRY_RUN=1 \
 		MOLE_OPTIMIZE_PS_SAMPLE_1=$'55 /usr/libexec/syspolicyd' \
 		MOLE_OPTIMIZE_PS_SAMPLE_2=$'60 /usr/libexec/syspolicyd' \
-		MOLE_OPTIMIZE_SWAPUSAGE='total = 8192.00M  used = 100.00M  free = 8092.00M' \
-		MOLE_OPTIMIZE_MEM_FREE_SAMPLE=70 \
-		MOLE_OPTIMIZE_RSS_SAMPLE=$'1000 Finder' \
 		MOLE_OPTIMIZE_VM_SAMPLE=$'1000 Finder' \
 		MOLE_OPTIMIZE_PROCTIME_SAMPLE=$'1 00:01 05:00 quietd' \
 		MOLE_OPTIMIZE_SPCTL_STATUS="assessments enabled" \
@@ -1815,9 +1925,6 @@ EOF
 	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" \
 		MOLE_OPTIMIZE_PS_SAMPLE_1=$'4 /usr/sbin/distnoted\n3 /usr/libexec/coreaudiod' \
 		MOLE_OPTIMIZE_PS_SAMPLE_2=$'5 /usr/sbin/distnoted\n2 /usr/libexec/coreaudiod' \
-		MOLE_OPTIMIZE_SWAPUSAGE='total = 8192.00M  used = 100.00M  free = 8092.00M' \
-		MOLE_OPTIMIZE_MEM_FREE_SAMPLE=70 \
-		MOLE_OPTIMIZE_RSS_SAMPLE=$'1000 Finder' \
 		MOLE_OPTIMIZE_VM_SAMPLE=$'1000 Finder' \
 		MOLE_OPTIMIZE_PROCTIME_SAMPLE=$'1 00:01 05:00 quietd' \
 		/bin/bash --noprofile --norc <<'EOF'
@@ -2525,4 +2632,271 @@ EOF
 	[[ "$output" == *"COUNT=0"* ]] || { echo "$output"; return 1; }
 	[[ "$output" == *"VALID_PRESENT"* ]] || return 1
 	[[ ! -e "$test_home/removed.log" ]] || return 1
+}
+
+@test "opt_prune_spotlight_orphan_rules parses rules in one Perl pass without per-index plutil forks" {
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/optimize/tasks.sh"
+
+mkdir -p "$HOME/Library/Preferences"
+cat > "$HOME/Library/Preferences/com.apple.Spotlight.plist" << 'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>EnabledPreferenceRules</key>
+<array>
+  <string>System.apps</string>
+  <string>Custom.rule&amp;test</string>
+  <string>com.example.kept</string>
+  <string>com.example.removed.spotlight</string>
+</array>
+</dict></plist>
+PLIST
+
+defaults() {
+    if [[ "$1" == "write" ]]; then
+        printf 'WRITTEN=%s\n' "$*"
+    fi
+    return 0
+}
+PLUTIL_LOG="$HOME/plutil.log"
+: > "$PLUTIL_LOG"
+eval "$(declare -f opt_prune_spotlight_orphan_rules | sed 's|/usr/bin/plutil|mock_plutil|g')"
+mock_plutil() {
+    printf '%s\n' "$*" >> "$PLUTIL_LOG"
+    command /usr/bin/plutil "$@"
+}
+bundle_has_installed_app() {
+    printf 'CHECKED=%s\n' "$1"
+    [[ "$1" == "com.example.removed.spotlight" ]] && return 1
+    return 0
+}
+optimize_task_result() { printf 'OUTCOME=%s\n' "$1"; }
+opt_msg() { printf 'MSG=%s\n' "$1"; }
+DRY_RUN=false
+opt_prune_spotlight_orphan_rules
+printf 'PLUTIL_INDEX_CALLS=%s\n' "$(grep -c 'EnabledPreferenceRules\.' "$PLUTIL_LOG" || true)"
+EOF
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == *"PLUTIL_INDEX_CALLS=0"* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"CHECKED=com.example.kept"* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"CHECKED=com.example.removed.spotlight"* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"Custom.rule&test"* ]] || { echo "$output"; return 1; }
+}
+
+@test "opt_prune_spotlight_orphan_rules falls back to plutil on non-string rule entries" {
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/optimize/tasks.sh"
+
+mkdir -p "$HOME/Library/Preferences"
+cat > "$HOME/Library/Preferences/com.apple.Spotlight.plist" << 'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>EnabledPreferenceRules</key>
+<array>
+  <dict>
+    <key>nested</key>
+    <string>com.example.nested</string>
+  </dict>
+</array>
+</dict></plist>
+PLIST
+
+PLUTIL_LOG="$HOME/plutil.log"
+: > "$PLUTIL_LOG"
+eval "$(declare -f opt_prune_spotlight_orphan_rules | sed 's|/usr/bin/plutil|mock_plutil|g')"
+mock_plutil() {
+    printf '%s\n' "$*" >> "$PLUTIL_LOG"
+    command /usr/bin/plutil "$@"
+}
+bundle_has_installed_app() {
+    printf 'CHECKED=%s\n' "$1"
+    return 1
+}
+optimize_task_result() { printf 'OUTCOME=%s\n' "$1"; }
+opt_msg() { printf 'MSG=%s\n' "$1"; }
+DRY_RUN=true
+opt_prune_spotlight_orphan_rules
+printf 'PLUTIL_INDEX_CALLS=%s\n' "$(grep -c 'EnabledPreferenceRules\.' "$PLUTIL_LOG" || true)"
+EOF
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == *"PLUTIL_INDEX_CALLS=1"* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"Failed to inspect Spotlight search rules"* ]] || { echo "$output"; return 1; }
+	[[ "$output" != *"CHECKED="* ]] || { echo "$output"; return 1; }
+}
+
+@test "opt_prune_spotlight_orphan_rules scopes batch parse to root EnabledPreferenceRules" {
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/optimize/tasks.sh"
+
+mkdir -p "$HOME/Library/Preferences"
+cat > "$HOME/Library/Preferences/com.apple.Spotlight.plist" << 'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>DisplayPreferences</key>
+<dict>
+  <key>EnabledPreferenceRules</key>
+  <array>
+    <string>System.nested</string>
+    <string>com.example.nested.orphan</string>
+  </array>
+</dict>
+<key>EnabledPreferenceRules</key>
+<array>
+  <string>com.example.root.installed</string>
+  <string>com.example.root.orphan</string>
+</array>
+</dict></plist>
+PLIST
+
+defaults() {
+    if [[ "$1" == "write" ]]; then
+        printf 'WRITTEN=%s\n' "$*"
+    fi
+    return 0
+}
+PLUTIL_LOG="$HOME/plutil.log"
+: > "$PLUTIL_LOG"
+eval "$(declare -f opt_prune_spotlight_orphan_rules | sed 's|/usr/bin/plutil|mock_plutil|g')"
+mock_plutil() {
+    printf '%s\n' "$*" >> "$PLUTIL_LOG"
+    command /usr/bin/plutil "$@"
+}
+bundle_has_installed_app() {
+    printf 'CHECKED=%s\n' "$1"
+    [[ "$1" == *.orphan ]] && return 1
+    return 0
+}
+optimize_task_result() { printf 'OUTCOME=%s\n' "$1"; }
+opt_msg() { printf 'MSG=%s\n' "$1"; }
+MOLE_DRY_RUN=0
+opt_prune_spotlight_orphan_rules
+printf 'PLUTIL_INDEX_CALLS=%s\n' "$(grep -c 'EnabledPreferenceRules\.' "$PLUTIL_LOG" || true)"
+EOF
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == *"PLUTIL_INDEX_CALLS=0"* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"CHECKED=com.example.root.installed"* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"CHECKED=com.example.root.orphan"* ]] || { echo "$output"; return 1; }
+	[[ "$output" != *"com.example.nested.orphan"* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"WRITTEN=write com.apple.Spotlight EnabledPreferenceRules -array com.example.root.installed"* ]] || { echo "$output"; return 1; }
+}
+
+
+@test "login item metadata batch maps mixed valid and corrupt plists to the right apps" {
+	setup_login_item_fixture
+	local root="$HOME/Applications"
+	mkdir -p "$root/GoodA.app/Contents" "$root/Bad.app/Contents" \
+		"$root/GoodB.app/Contents" "$root/GoodC.app/Contents"
+	cat > "$root/GoodA.app/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0"?><plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.example.a</string>
+<key>CFBundleName</key><string>GoodA</string>
+<key>CFBundleExecutable</key><string>GoodA</string>
+</dict></plist>
+PLIST
+	printf 'not a plist' > "$root/Bad.app/Contents/Info.plist"
+	cat > "$root/GoodB.app/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0"?><plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.example.b</string>
+<key>CFBundleName</key><string>GoodB</string>
+<key>CFBundleExecutable</key><string>GoodB</string>
+</dict></plist>
+PLIST
+	cat > "$root/GoodC.app/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0"?><plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.example.c</string>
+<key>CFBundleName</key><string>GoodC</string>
+<key>CFBundleExecutable</key><string>GoodC</string>
+</dict></plist>
+PLIST
+
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" ROOT="$root" /bin/bash --noprofile --norc <<'INNER'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/optimize/tasks.sh"
+scan=$(mktemp)
+meta=$(mktemp)
+printf '%s\0' "$ROOT/GoodA.app" "$ROOT/Bad.app" "$ROOT/GoodB.app" "$ROOT/GoodC.app" > "$scan"
+_login_item_build_metadata_inventory "$scan" "$meta" ""
+python3 - "$meta" <<'PY'
+import sys
+data = open(sys.argv[1], "rb").read().split(b"\0")
+fields = [p.decode() for p in data]
+recs = []
+i = 0
+while i + 4 < len(fields):
+    path, st, dn, bn, ex = fields[i:i+5]
+    if not path:
+        break
+    recs.append((path, st, dn, bn, ex))
+    i += 5
+by = {r[0].rsplit("/", 1)[-1]: r for r in recs}
+assert by["GoodA.app"][1] == "ready" and by["GoodA.app"][3] == "GoodA", by.get("GoodA.app")
+assert by["Bad.app"][1] == "invalid", by.get("Bad.app")
+assert by["GoodB.app"][1] == "ready" and by["GoodB.app"][3] == "GoodB", by.get("GoodB.app")
+assert by["GoodC.app"][1] == "ready" and by["GoodC.app"][3] == "GoodC", by.get("GoodC.app")
+print("mapped-ok")
+PY
+rm -f "$scan" "$meta"
+INNER
+
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == *"mapped-ok"* ]]
+}
+
+@test "login item metadata skips bisecting CFBundleDisplayName" {
+	setup_login_item_fixture
+	local root="$HOME/Applications"
+	local i
+	for i in 1 2 3 4 5; do
+		mkdir -p "$root/App$i.app/Contents"
+		cat > "$root/App$i.app/Contents/Info.plist" <<PLIST
+<?xml version="1.0"?><plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.example.n$i</string>
+<key>CFBundleName</key><string>App$i</string>
+<key>CFBundleExecutable</key><string>App$i</string>
+</dict></plist>
+PLIST
+	done
+
+	# Hardcoded /usr/bin/plutil in the worker cannot be PATH-mocked; lock the
+	# no-bisect guard in source and the semantic mapping for absent DisplayName.
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" ROOT="$root" /bin/bash --noprofile --norc <<'INNER'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/optimize/tasks.sh"
+grep -F '[[ "$key" != "CFBundleDisplayName" ]]' "$PROJECT_ROOT/lib/optimize/tasks.sh" >/dev/null
+scan=$(mktemp); meta=$(mktemp)
+printf '%s\0' "$ROOT/App1.app" "$ROOT/App2.app" "$ROOT/App3.app" "$ROOT/App4.app" "$ROOT/App5.app" > "$scan"
+_login_item_build_metadata_inventory "$scan" "$meta" ""
+python3 - "$meta" <<'PY'
+import sys
+data = open(sys.argv[1], "rb").read().split(b"\0")
+fields = [p.decode() for p in data]
+recs = []
+i = 0
+while i + 4 < len(fields):
+    path, st, dn, bn, ex = fields[i:i+5]
+    if not path:
+        break
+    recs.append((path, st, dn, bn, ex))
+    i += 5
+assert len(recs) == 5, recs
+for path, st, dn, bn, ex in recs:
+    assert st == "ready", (path, st)
+    assert dn == "", (path, dn)
+    assert bn.startswith("App"), (path, bn)
+    assert ex.startswith("App"), (path, ex)
+print("display-skip-ok")
+PY
+rm -f "$scan" "$meta"
+INNER
+
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == *"display-skip-ok"* ]]
 }

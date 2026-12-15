@@ -12,7 +12,6 @@ import (
 
 	"github.com/shirou/gopsutil/v4/disk"
 	"github.com/shirou/gopsutil/v4/host"
-	"github.com/shirou/gopsutil/v4/net"
 )
 
 // RingBuffer is a fixed-size circular buffer for float64 values.
@@ -218,6 +217,8 @@ type ThermalStatus struct {
 	SystemPower  float64 `json:"system_power"`  // System power consumption in Watts
 	AdapterPower float64 `json:"adapter_power"` // AC adapter max power in Watts
 	BatteryPower float64 `json:"battery_power"` // Battery charge/discharge power in Watts (positive = discharging)
+
+	probeDesktopPower bool // Battery absent and no direct system wattage in IORegistry.
 }
 
 type SensorReading struct {
@@ -244,7 +245,7 @@ type Collector struct {
 	lastBT   []BluetoothDevice
 
 	// Fast metrics (1s).
-	prevNet             map[string]net.IOCountersStat
+	prevNet             map[string]networkSample
 	lastNetAt           time.Time
 	rxHistoryBuf        *RingBuffer
 	txHistoryBuf        *RingBuffer
@@ -265,6 +266,8 @@ type Collector struct {
 	hasEnrichment     bool
 	processEnrichment processEnrichment
 	hasProcessData    bool
+	readDesktopPower  func() float64
+	skipTUIUnused     bool
 }
 
 type collectedMetrics struct {
@@ -317,23 +320,34 @@ type processEnrichment struct {
 
 func NewCollector(options ProcessWatchOptions) *Collector {
 	c := &Collector{
-		prevNet:        make(map[string]net.IOCountersStat),
+		prevNet:        make(map[string]networkSample),
 		rxHistoryBuf:   NewRingBuffer(NetworkHistorySize),
 		txHistoryBuf:   NewRingBuffer(NetworkHistorySize),
 		cachedNetIPs:   make(map[string]string),
 		processWatch:   options.SnapshotConfig(),
 		processWatcher: NewProcessWatcher(options),
+
+		readDesktopPower: readSMCDesktopPower,
 	}
 	c.primeNetworkCounters(time.Now())
 	return c
 }
 
-func collectHostInfo() *host.InfoStat {
+var collectHostInfoFunc = collectGopsutilHostInfo
+
+func collectGopsutilHostInfo() *host.InfoStat {
 	hostInfo, _ := host.Info()
 	if hostInfo == nil {
 		hostInfo = &host.InfoStat{}
 	}
 	return hostInfo
+}
+
+func collectHostInfo() *host.InfoStat {
+	if info := collectHostInfoFunc(); info != nil {
+		return info
+	}
+	return &host.InfoStat{}
 }
 
 func collectConcurrently(tasks ...func() error) error {
@@ -435,6 +449,12 @@ func (c *Collector) collectFull() (MetricsSnapshot, error) {
 		next.cpuECores = collected.cpuStats.ECoreCount
 	}
 
+	// Share one AppleSmartBattery ioreg read across the concurrent battery
+	// and thermal collectors in this sweep, and one SPDisplaysDataType read
+	// across the GPU and hardware collectors.
+	sb := &smartBatteryReader{}
+	dp := &displaysProfilerReader{}
+
 	// Launch independent collection tasks.
 	tasks := []func() error{
 		func() error { return cpuErr },
@@ -454,11 +474,7 @@ func (c *Collector) collectFull() (MetricsSnapshot, error) {
 			}
 			return
 		},
-		func() error {
-			collected.trashSize, collected.trashApprox = collectTrashSize()
-			next.trashSize, next.trashApprox = collected.trashSize, collected.trashApprox
-			return nil
-		},
+
 		func() (err error) { collected.diskIO = c.collectDiskIO(now); return nil },
 		func() (err error) { collected.netStats = c.collectNetworkFull(now); return nil },
 		func() error {
@@ -467,37 +483,46 @@ func (c *Collector) collectFull() (MetricsSnapshot, error) {
 			return nil
 		},
 		func() error {
-			collected.batteryStats, _ = collectBatteries()
+			collected.batteryStats, _ = collectBatteriesWith(sb)
 			next.batteries = slices.Clone(collected.batteryStats)
 			return nil
 		},
 		func() error {
-			collected.thermalStats = collectThermal()
+			collected.thermalStats = collectThermalWith(sb)
 			next.thermal = collected.thermalStats
 			return nil
 		},
 		// Sensors disabled - CPU temp already shown in CPU card
 		// collect(func() (err error) { sensorStats, _ = collectSensors(); return nil })
 		func() (err error) {
-			collected.gpuStats, err = c.collectGPU(now)
+			collected.gpuStats, err = c.collectGPUWith(now, dp)
 			if err == nil {
 				next.gpu = slices.Clone(collected.gpuStats)
 			}
 			return
 		},
-		func() (err error) {
-			// Bluetooth is slow; cache for 30s.
-			if now.Sub(c.lastBTAt) > 30*time.Second || len(c.lastBT) == 0 {
-				collected.btStats = c.collectBluetooth(now)
-				c.lastBT = collected.btStats
-				c.lastBTAt = now
-			} else {
-				collected.btStats = c.lastBT
-			}
-			next.bluetooth = slices.Clone(collected.btStats)
-			return nil
-		},
 		func() error { return collectProcessesInto(&collected) },
+	}
+	if !c.skipTUIUnused {
+		tasks = append(tasks,
+			func() error {
+				collected.trashSize, collected.trashApprox = collectTrashSize()
+				next.trashSize, next.trashApprox = collected.trashSize, collected.trashApprox
+				return nil
+			},
+			func() (err error) {
+				// Bluetooth is slow; cache for 30s.
+				if now.Sub(c.lastBTAt) > 30*time.Second || len(c.lastBT) == 0 {
+					collected.btStats = c.collectBluetooth(now)
+					c.lastBT = collected.btStats
+					c.lastBTAt = now
+				} else {
+					collected.btStats = c.lastBT
+				}
+				next.bluetooth = slices.Clone(collected.btStats)
+				return nil
+			},
+		)
 	}
 	// Hardware info is expensive and rarely changes, so refresh it every 10
 	// minutes. Its subprocesses join the burst instead of running after it.
@@ -505,7 +530,7 @@ func (c *Collector) collectFull() (MetricsSnapshot, error) {
 	hwDone := false
 	if !c.hasStatic || now.Sub(c.lastHWAt) > 10*time.Minute {
 		tasks = append(tasks, func() error {
-			hwStatic = collectHardwareStatic()
+			hwStatic = collectHardwareStaticWith(dp)
 			hwDone = true
 			return nil
 		})
@@ -661,6 +686,13 @@ func (c *Collector) applyEnrichment(snapshot *MetricsSnapshot, preserveLiveProce
 	}
 	if c.hasEnrichment {
 		c.enrichment.apply(snapshot)
+		// Full, fast and process snapshots all pass here. Keep the registry
+		// reading in the cache so a failed SMC sample falls back to telemetry.
+		if snapshot.Thermal.probeDesktopPower && c.readDesktopPower != nil {
+			if watts := c.readDesktopPower(); watts > 0 {
+				snapshot.Thermal.SystemPower = watts
+			}
+		}
 		snapshot.HealthScore, snapshot.HealthScoreMsg = calculateHealthScore(
 			snapshot.CPU,
 			snapshot.Memory,

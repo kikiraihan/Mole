@@ -6,8 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -55,6 +59,36 @@ func TestShouldSkipDiskPartition(t *testing.T) {
 				Fstype:     "apfs",
 			},
 			want: true,
+		},
+		{
+			name: "skip hidden simulator runtime image",
+			part: disk.PartitionStat{
+				Device:     "/dev/disk9s1",
+				Mountpoint: "/Library/Developer/CoreSimulator/Volumes/iOS_23F77",
+				Fstype:     "apfs",
+				Opts:       []string{"ro", "nosuid", "nobrowse", "journaled", "noatime", "nodev"},
+			},
+			want: true,
+		},
+		{
+			name: "keep browsable external disk",
+			part: disk.PartitionStat{
+				Device:     "/dev/disk4s1",
+				Mountpoint: "/Volumes/Backup",
+				Fstype:     "apfs",
+				Opts:       []string{"rw", "journaled"},
+			},
+			want: false,
+		},
+		{
+			name: "keep writable nobrowse disk such as a Time Machine backup",
+			part: disk.PartitionStat{
+				Device:     "/dev/disk5s2",
+				Mountpoint: "/Volumes/Backups of Mac",
+				Fstype:     "apfs",
+				Opts:       []string{"rw", "nodev", "nosuid", "journaled", "nobrowse"},
+			},
+			want: false,
 		},
 	}
 
@@ -277,6 +311,7 @@ func TestCollectDisksFastSkipsSlowCorrections(t *testing.T) {
 			Path:        path,
 			Fstype:      "apfs",
 			Total:       rawTotal,
+			Free:        rawTotal - rawUsed,
 			Used:        rawUsed,
 			UsedPercent: 50,
 		}, nil
@@ -721,5 +756,385 @@ func TestFinderPurgeableBytesIgnoresCorrectedTotal(t *testing.T) {
 	}
 	if got := finderPurgeableBytes(finderFree, rawFree); got != 0 {
 		t.Fatalf("purgeable when finder below statfs = %d, want 0", got)
+	}
+}
+
+// Test-only shortcuts; production code passes the diskPlistProbe it already
+// built for the mount.
+
+func correctDiskTotalBytes(mountpoint string, rawTotal uint64) uint64 {
+	return correctDiskTotalBytesWithProbe(rawTotal, newDiskPlistProbe(mountpoint))
+}
+
+func correctAPFSDiskUsage(mountpoint string, total, rawUsed, rawFree uint64) (used uint64, usedPercent float64, purgeable uint64) {
+	return correctAPFSDiskUsageWithProbe(mountpoint, total, rawUsed, rawFree, newDiskPlistProbe(mountpoint))
+}
+
+func TestExtractPlistBoolAndString(t *testing.T) {
+	plist := "<dict>\n\t<key>Internal</key>\n\t<true/>\n\t<key>Ejectable</key>\n\t<false/>\n\t<key>SMARTStatus</key>\n\t<string>Not Supported</string>\n\t<key>Empty</key>\n\t<string></string>\n\t<key>Size</key>\n\t<integer>1</integer>\n</dict>"
+	if v, ok := extractPlistBool(plist, "Internal"); !ok || !v {
+		t.Fatalf("Internal = %v, %v; want true, true", v, ok)
+	}
+	if v, ok := extractPlistBool(plist, "Ejectable"); !ok || v {
+		t.Fatalf("Ejectable = %v, %v; want false, true", v, ok)
+	}
+	if _, ok := extractPlistBool(plist, "Size"); ok {
+		t.Fatal("a non-boolean value must not read as a boolean")
+	}
+	if _, ok := extractPlistBool(plist, "Missing"); ok {
+		t.Fatal("a missing key must not read as a boolean")
+	}
+	if v, ok := extractPlistString(plist, "SMARTStatus"); !ok || v != "Not Supported" {
+		t.Fatalf("SMARTStatus = %q, %v", v, ok)
+	}
+	if v, ok := extractPlistString(plist, "Empty"); !ok || v != "" {
+		t.Fatalf("Empty = %q, %v", v, ok)
+	}
+	if _, ok := extractPlistString(plist, "Internal"); ok {
+		t.Fatal("a boolean value must not read as a string")
+	}
+}
+
+// The volume plist already holds Internal and SMARTStatus, so a collection
+// pass reads them from the probe it made for the size corrections and never
+// spawns the text `diskutil info <disk>`. A plist missing either key keeps the
+// text read and its result.
+func TestCollectDisksReadsMetadataFromVolumePlist(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("diskutil metadata is macOS-only")
+	}
+	origPartitions, origUsage := diskPartitionsFunc, diskUsageFunc
+	origRunCmd, origCommandExists := runCmd, commandExists
+	origCache, origCacheAt := diskMetadataCache, lastDiskCacheAt
+	t.Cleanup(func() {
+		diskPartitionsFunc, diskUsageFunc = origPartitions, origUsage
+		runCmd, commandExists = origRunCmd, origCommandExists
+		diskMetadataCache, lastDiskCacheAt = origCache, origCacheAt
+	})
+	t.Setenv("MOLE_TEST_NO_AUTH", "1")
+
+	const total = uint64(500) << 30
+	plists := map[string]string{
+		// Internal startup volume: both keys present.
+		"/": "<plist><dict><key>Internal</key>\n\t<true/>\n\t<key>SMARTStatus</key>\n\t<string>Verified</string></dict></plist>",
+		// Disk image: both keys present, external.
+		"/Volumes/Image": "<plist><dict><key>Internal</key><false/><key>SMARTStatus</key><string>Not Supported</string></dict></plist>",
+		// USB disk whose volume plist omits SMARTStatus: keep the text read.
+		"/Volumes/USB": "<plist><dict><key>Internal</key><false/></dict></plist>",
+	}
+	diskPartitionsFunc = func(bool) ([]disk.PartitionStat, error) {
+		return []disk.PartitionStat{
+			{Device: "/dev/disk3s1s1", Mountpoint: "/", Fstype: "apfs"},
+			{Device: "/dev/disk5s1", Mountpoint: "/Volumes/Image", Fstype: "hfs"},
+			{Device: "/dev/disk6s1", Mountpoint: "/Volumes/USB", Fstype: "exfat"},
+		}, nil
+	}
+	diskUsageFunc = func(string) (*disk.UsageStat, error) {
+		return &disk.UsageStat{Total: total, Used: total / 2, Free: total / 2, UsedPercent: 50}, nil
+	}
+	commandExists = func(name string) bool { return name == "diskutil" }
+	diskMetadataCache = make(map[string]diskMetadata)
+	lastDiskCacheAt = time.Time{}
+	var textCalls []string
+	runCmd = func(_ context.Context, name string, args ...string) (string, error) {
+		if name != "diskutil" {
+			t.Fatalf("unexpected command %q %q", name, args)
+		}
+		if len(args) == 3 && args[1] == "-plist" {
+			return plists[args[2]], nil
+		}
+		textCalls = append(textCalls, args[len(args)-1])
+		return "Device Location: External\nSMART Status: Verified\n", nil
+	}
+
+	got, err := collectDisks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(textCalls) != 1 || textCalls[0] != "disk6" {
+		t.Fatalf("text diskutil calls = %q, want only disk6", textCalls)
+	}
+	want := map[string]diskMetadata{
+		"/dev/disk3s1s1": {External: false, SmartStatus: smartStatusVerified},
+		"/dev/disk5s1":   {External: true, SmartStatus: smartStatusUnsupported},
+		"/dev/disk6s1":   {External: true, SmartStatus: smartStatusVerified},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d disks, want %d: %#v", len(got), len(want), got)
+	}
+	for _, d := range got {
+		w := want[d.Device]
+		if d.External != w.External || d.SmartStatus != w.SmartStatus {
+			t.Errorf("%s metadata = external %v smart %q, want %+v", d.Device, d.External, d.SmartStatus, w)
+		}
+	}
+}
+
+func TestScanTrashSizeReportsIncompleteRead(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	trash := filepath.Join(home, ".Trash")
+	hidden := filepath.Join(trash, "hidden")
+
+	check := func(wantSize uint64, wantApprox bool) {
+		t.Helper()
+		size, approx := scanTrashSize()
+		if size != wantSize || approx != wantApprox {
+			t.Fatalf("trash size = (%d, %t), want (%d, %t)", size, approx, wantSize, wantApprox)
+		}
+	}
+	check(0, false)
+	if err := os.MkdirAll(hidden, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(trash, "visible"), []byte("12345678"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hidden, "file"), []byte("1234567"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(hidden, filepath.Join(trash, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	check(15, false)
+
+	t.Cleanup(func() {
+		if err := os.Chmod(trash, 0o700); err != nil {
+			t.Error(err)
+		}
+		if err := os.Chmod(hidden, 0o700); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := os.Chmod(hidden, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.ReadDir(hidden); !errors.Is(err, os.ErrPermission) {
+		t.Skip("file system or user permits reading a mode-000 directory")
+	}
+	check(8, true)
+	if err := os.Chmod(trash, 0); err != nil {
+		t.Fatal(err)
+	}
+	check(0, true)
+}
+
+func resetTrashSizeCacheForTest(t *testing.T) {
+	t.Helper()
+	origCachedAt := trashSizeCachedAt
+	origCachedValue := trashSizeCachedValue
+	origCachedApprox := trashSizeCachedApprox
+	origCachedMod := trashSizeCachedModTime
+	origCachedHasMod := trashSizeCachedHasMod
+	origInFlight := trashSizeInFlight
+	origTTL := trashSizeCacheTTL
+	origBackoff := trashSizeApproxBackoff
+	origNow := trashSizeNowFunc
+	origStat := trashSizeStatModTimeFunc
+	origScan := scanTrashSizeFunc
+
+	trashSizeCacheMu.Lock()
+	trashSizeCachedAt = time.Time{}
+	trashSizeCachedValue = 0
+	trashSizeCachedApprox = false
+	trashSizeCachedModTime = time.Time{}
+	trashSizeCachedHasMod = false
+	trashSizeInFlight = nil
+	trashSizeCacheMu.Unlock()
+
+	t.Cleanup(func() {
+		trashSizeCacheMu.Lock()
+		trashSizeCachedAt = origCachedAt
+		trashSizeCachedValue = origCachedValue
+		trashSizeCachedApprox = origCachedApprox
+		trashSizeCachedModTime = origCachedMod
+		trashSizeCachedHasMod = origCachedHasMod
+		trashSizeInFlight = origInFlight
+		trashSizeCacheTTL = origTTL
+		trashSizeApproxBackoff = origBackoff
+		trashSizeNowFunc = origNow
+		trashSizeStatModTimeFunc = origStat
+		scanTrashSizeFunc = origScan
+		trashSizeCacheMu.Unlock()
+	})
+}
+
+func TestCollectTrashSizeBacksOffAfterApproxWhenUnchanged(t *testing.T) {
+	resetTrashSizeCacheForTest(t)
+
+	now := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	trashMod := now.Add(-time.Minute)
+	var scans int
+
+	trashSizeNowFunc = func() time.Time { return now }
+	trashSizeStatModTimeFunc = func() (time.Time, bool) { return trashMod, true }
+	scanTrashSizeFunc = func() (uint64, bool) {
+		scans++
+		return 1024, true
+	}
+
+	gotSize, gotApprox := collectTrashSize()
+	if gotSize != 1024 || !gotApprox || scans != 1 {
+		t.Fatalf("first call = (%d, %t), scans=%d; want (1024, true), scans=1", gotSize, gotApprox, scans)
+	}
+
+	// Past normal 5s TTL, still within 30s approx backoff with unchanged mtime.
+	now = now.Add(15 * time.Second)
+	gotSize, gotApprox = collectTrashSize()
+	if gotSize != 1024 || !gotApprox || scans != 1 {
+		t.Fatalf("within backoff = (%d, %t), scans=%d; want cached (1024, true), scans=1", gotSize, gotApprox, scans)
+	}
+
+	// Once backoff expires, rescan runs again.
+	now = now.Add(20 * time.Second)
+	gotSize, gotApprox = collectTrashSize()
+	if gotSize != 1024 || !gotApprox || scans != 2 {
+		t.Fatalf("after backoff = (%d, %t), scans=%d; want (1024, true), scans=2", gotSize, gotApprox, scans)
+	}
+}
+
+func TestCollectTrashSizeRescansAfterApproxWhenTrashModTimeChanges(t *testing.T) {
+	resetTrashSizeCacheForTest(t)
+
+	now := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	trashMod := now.Add(-time.Minute)
+	var scans int
+
+	trashSizeNowFunc = func() time.Time { return now }
+	trashSizeStatModTimeFunc = func() (time.Time, bool) { return trashMod, true }
+	scanTrashSizeFunc = func() (uint64, bool) {
+		scans++
+		if scans == 1 {
+			return 2048, true
+		}
+		return 0, false
+	}
+
+	gotSize, gotApprox := collectTrashSize()
+	if gotSize != 2048 || !gotApprox || scans != 1 {
+		t.Fatalf("first call = (%d, %t), scans=%d; want (2048, true), scans=1", gotSize, gotApprox, scans)
+	}
+
+	// Trash is emptied: mtime advances, so after normal 5s TTL backoff is bypassed.
+	now = now.Add(6 * time.Second)
+	trashMod = now
+	gotSize, gotApprox = collectTrashSize()
+	if gotSize != 0 || gotApprox || scans != 2 {
+		t.Fatalf("after mtime change = (%d, %t), scans=%d; want (0, false), scans=2", gotSize, gotApprox, scans)
+	}
+}
+
+func TestCollectTrashSizeKeepsNormalTTLAfterExactScan(t *testing.T) {
+	resetTrashSizeCacheForTest(t)
+
+	now := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	trashMod := now.Add(-time.Minute)
+	var scans int
+
+	trashSizeNowFunc = func() time.Time { return now }
+	trashSizeStatModTimeFunc = func() (time.Time, bool) { return trashMod, true }
+	scanTrashSizeFunc = func() (uint64, bool) {
+		scans++
+		return uint64(scans * 100), false
+	}
+
+	gotSize, gotApprox := collectTrashSize()
+	if gotSize != 100 || gotApprox || scans != 1 {
+		t.Fatalf("first call = (%d, %t), scans=%d; want (100, false), scans=1", gotSize, gotApprox, scans)
+	}
+
+	now = now.Add(4 * time.Second)
+	gotSize, gotApprox = collectTrashSize()
+	if gotSize != 100 || gotApprox || scans != 1 {
+		t.Fatalf("within TTL = (%d, %t), scans=%d; want (100, false), scans=1", gotSize, gotApprox, scans)
+	}
+
+	// Exact scans never enter approx backoff even when mtime is unchanged.
+	now = now.Add(2 * time.Second)
+	gotSize, gotApprox = collectTrashSize()
+	if gotSize != 200 || gotApprox || scans != 2 {
+		t.Fatalf("past TTL = (%d, %t), scans=%d; want (200, false), scans=2", gotSize, gotApprox, scans)
+	}
+}
+
+func TestCollectTrashSizeDeduplicatesConcurrentScans(t *testing.T) {
+	resetTrashSizeCacheForTest(t)
+
+	now := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	trashMod := now.Add(-time.Minute)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var scans atomic.Int32
+
+	trashSizeNowFunc = func() time.Time { return now }
+	trashSizeStatModTimeFunc = func() (time.Time, bool) { return trashMod, true }
+	scanTrashSizeFunc = func() (uint64, bool) {
+		if scans.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+		return 4096, true
+	}
+
+	const workers = 4
+	results := make([]struct {
+		size   uint64
+		approx bool
+	}, workers)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		results[0].size, results[0].approx = collectTrashSize()
+	})
+	<-started
+	for i := 1; i < workers; i++ {
+		idx := i
+		wg.Go(func() {
+			results[idx].size, results[idx].approx = collectTrashSize()
+		})
+	}
+	// Give waiters a moment to park on the in-flight channel before releasing.
+	time.Sleep(10 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	if got := scans.Load(); got != 1 {
+		t.Fatalf("concurrent collectTrashSize calls triggered %d scans, want 1", got)
+	}
+	for i, res := range results {
+		if res.size != 4096 || !res.approx {
+			t.Fatalf("worker %d got (%d, %t), want (4096, true)", i, res.size, res.approx)
+		}
+	}
+}
+
+func TestCollectTrashSizeSkipsBackoffWhenTrashChangesDuringScan(t *testing.T) {
+	resetTrashSizeCacheForTest(t)
+
+	now := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	trashMod := now.Add(-time.Minute)
+	var scans int
+
+	trashSizeNowFunc = func() time.Time { return now }
+	trashSizeStatModTimeFunc = func() (time.Time, bool) { return trashMod, true }
+	scanTrashSizeFunc = func() (uint64, bool) {
+		scans++
+		if scans == 1 {
+			// Mutate mtime while the scan is running.
+			trashMod = now.Add(time.Second)
+			return 512, true
+		}
+		return 768, false
+	}
+
+	gotSize, gotApprox := collectTrashSize()
+	if gotSize != 512 || !gotApprox || scans != 1 {
+		t.Fatalf("first call = (%d, %t), scans=%d; want (512, true), scans=1", gotSize, gotApprox, scans)
+	}
+
+	// Because mtime shifted mid-scan, we do not pin it for 30s backoff.
+	now = now.Add(6 * time.Second)
+	gotSize, gotApprox = collectTrashSize()
+	if gotSize != 768 || gotApprox || scans != 2 {
+		t.Fatalf("after mid-scan mutation = (%d, %t), scans=%d; want (768, false), scans=2", gotSize, gotApprox, scans)
 	}
 }

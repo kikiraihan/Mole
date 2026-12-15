@@ -38,6 +38,7 @@ set -euo pipefail
 source "$PROJECT_ROOT/bin/clean.sh"
 DRY_RUN="$TEST_DRY_RUN"
 PROTECT_FINDER_METADATA=false
+PROTECT_DS_STORE=false
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
 should_protect_path() { return 1; }
@@ -77,6 +78,7 @@ source "$PROJECT_ROOT/bin/clean.sh"
 EXTERNAL_VOLUME_TARGET="$HOME/External"
 DRY_RUN="$TEST_DRY_RUN"
 PROTECT_FINDER_METADATA=false
+PROTECT_DS_STORE=false
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
 run_with_timeout() {
@@ -120,6 +122,7 @@ set -euo pipefail
 source "$PROJECT_ROOT/bin/clean.sh"
 DRY_RUN="$TEST_DRY_RUN"
 PROTECT_FINDER_METADATA=true
+PROTECT_DS_STORE=true
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
 should_protect_path() { return 1; }
@@ -153,6 +156,37 @@ EOF
     done
 }
 
+@test "external cleanup can remove .DS_Store while keeping AppleDouble metadata" {
+    for dry_run in true false; do
+        local test_home="$HOME/split-$dry_run"
+        local volume="$test_home/External"
+        mkdir -p "$volume"
+        touch "$volume/.DS_Store" "$volume/._photo"
+        run env HOME="$test_home" VOLUME="$volume" TEST_DRY_RUN="$dry_run" \
+            PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/clean.sh"
+DRY_RUN="$TEST_DRY_RUN"
+PROTECT_FINDER_METADATA=true
+PROTECT_DS_STORE=false
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+should_protect_path() { return 1; }
+is_path_whitelisted() { return 1; }
+safe_remove() { printf '%s\n' "$1" >> "$HOME/sinks"; }
+record_dry_run_cleanup_target() { printf '%s\n' "$1" >> "$HOME/sinks"; }
+clean_external_volume_target "$VOLUME"
+[[ -f "$VOLUME/._photo" ]] || exit 1
+! grep -Fxq "$VOLUME/._photo" "$HOME/sinks" || exit 1
+grep -Fxq "$VOLUME/.DS_Store" "$HOME/sinks" || exit 1
+EOF
+        [ "$status" -eq 0 ] || {
+            echo "$output"
+            return 1
+        }
+    done
+}
+
 @test "external cleanup sizes a temporary root with an unlistable child instead of cancelling" {
     local volume="$HOME/External"
     mkdir -p "$volume/.TemporaryItems/locked"
@@ -175,6 +209,72 @@ EOF
         return 1
     }
     grep -Eq "^$volume/\.TemporaryItems [1-9][0-9]*\$" "$HOME/sinks" || return 1
+}
+
+@test "external cleanup continues when an AppleDouble metadata file size check fails" {
+    local volume="$HOME/External-metadata-fail"
+    mkdir -p "$volume"
+    printf 'data\n' > "$volume/._readable"
+    printf 'data\n' > "$volume/._unreadable"
+    run env VOLUME="$volume" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/clean.sh"
+DRY_RUN=true
+PROTECT_FINDER_METADATA=false
+PROTECT_DS_STORE=false
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+should_protect_path() { return 1; }
+is_path_whitelisted() { return 1; }
+record_dry_run_cleanup_target() { printf '%s %s\n' "$1" "$2" >> "$HOME/sinks"; }
+get_path_size_kb() {
+    if [[ "$1" == */._unreadable ]]; then
+        return 1
+    fi
+    printf '4\n'
+    return 0
+}
+clean_external_volume_target "$VOLUME"
+EOF
+    [ "$status" -eq 0 ] || {
+        echo "$output"
+        return 1
+    }
+    grep -Eq "^$volume/\._readable [1-9][0-9]*\$" "$HOME/sinks" || return 1
+    grep -Eq "^$volume/\._unreadable 0\$" "$HOME/sinks" || return 1
+}
+
+@test "external cleanup continues when an AppleDouble metadata file size check times out" {
+    local volume="$HOME/External-metadata-timeout"
+    mkdir -p "$volume"
+    printf 'data\n' > "$volume/._readable"
+    printf 'data\n' > "$volume/._slow"
+    run env VOLUME="$volume" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/clean.sh"
+DRY_RUN=true
+PROTECT_FINDER_METADATA=false
+PROTECT_DS_STORE=false
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+should_protect_path() { return 1; }
+is_path_whitelisted() { return 1; }
+record_dry_run_cleanup_target() { printf '%s %s known=%s\n' "$1" "$2" "$4" >> "$HOME/sinks"; }
+get_path_size_kb() {
+    if [[ "$1" == */._slow ]]; then
+        return 124
+    fi
+    printf '4\n'
+    return 0
+}
+clean_external_volume_target "$VOLUME"
+EOF
+    [ "$status" -eq 0 ] || {
+        echo "$output"
+        return 1
+    }
+    grep -Eq "^$volume/\._readable 4 known=true\$" "$HOME/sinks" || return 1
+    grep -Eq "^$volume/\._slow 0 known=false\$" "$HOME/sinks" || return 1
 }
 
 @test "external scan failures name the first cause and keep full diagnostics in logs" {

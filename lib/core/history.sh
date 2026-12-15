@@ -347,6 +347,9 @@ history_start_session() {
 
 history_finish_session() {
     [[ -z "$HISTORY_ACTIVE_COMMAND" ]] && return 0
+    if [[ -n "$HISTORY_ACTIVE_RUN_ID" ]]; then
+        HISTORY_ENDED_KEYS+=$'\x1e'"${HISTORY_ACTIVE_COMMAND}"$'\x1f'"${HISTORY_ACTIVE_RUN_ID}"$'\x1f'
+    fi
 
     HISTORY_SESSION_COMMANDS+=("$HISTORY_ACTIVE_COMMAND")
     HISTORY_SESSION_RUN_IDS+=("$HISTORY_ACTIVE_RUN_ID")
@@ -368,13 +371,63 @@ history_finish_session() {
     history_reset_active_session
 }
 
+# Index of the ended run the last operation line was added to, so the counts
+# condensed after that line go to the same run. Empty otherwise.
+HISTORY_LATE_INDEX=""
+# Every ended identified run as \x1e<command>\x1f<run id>\x1f, so a row of a
+# run that never ended is not checked against every ended session.
+HISTORY_ENDED_KEYS=""
+
+# Find an ended run with this identity. Uninstall starts Homebrew autoremove
+# and the Dock refresh in the background, so their rows can follow the run's
+# end marker; they still belong to that run, not to a new open session.
+history_find_ended_run() {
+    local command="$1" run_id="$2" idx
+    [[ -n "$run_id" ]] || return 1
+    [[ "$HISTORY_ENDED_KEYS" == *$'\x1e'"${command}"$'\x1f'"${run_id}"$'\x1f'* ]] || return 1
+    for ((idx = ${#HISTORY_SESSION_COMMANDS[@]} - 1; idx >= 0; idx--)); do
+        [[ "${HISTORY_SESSION_RUN_IDS[$idx]}" == "$run_id" &&
+            "${HISTORY_SESSION_COMMANDS[$idx]}" == "$command" ]] || continue
+        HISTORY_LATE_INDEX=$idx
+        return 0
+    done
+    return 1
+}
+
+# Add per-action counts (removed trashed skipped failed failed_tasks rebuilt
+# other) to the ended run at HISTORY_LATE_INDEX.
+history_add_ended_run_counts() {
+    local idx=$HISTORY_LATE_INDEX
+    HISTORY_SESSION_REMOVED[idx]=$((HISTORY_SESSION_REMOVED[idx] + $1))
+    HISTORY_SESSION_TRASHED[idx]=$((HISTORY_SESSION_TRASHED[idx] + $2))
+    HISTORY_SESSION_SKIPPED[idx]=$((HISTORY_SESSION_SKIPPED[idx] + $3))
+    HISTORY_SESSION_FAILED[idx]=$((HISTORY_SESSION_FAILED[idx] + $4))
+    HISTORY_SESSION_FAILED_TASKS[idx]=$((HISTORY_SESSION_FAILED_TASKS[idx] + $5))
+    HISTORY_SESSION_REBUILT[idx]=$((HISTORY_SESSION_REBUILT[idx] + $6))
+    HISTORY_SESSION_OTHER[idx]=$((HISTORY_SESSION_OTHER[idx] + $7))
+    HISTORY_SESSION_OPERATIONS[idx]=$((HISTORY_SESSION_OPERATIONS[idx] + $1 + $2 + $3 + $4 + $5 + $6 + $7))
+}
+
 history_record_operation() {
     local command="$1"
     local action="$2"
     local timestamp="$3"
     local run_id="${4:-}"
 
+    HISTORY_LATE_INDEX=""
     if ! history_activate_session "$command" "$run_id"; then
+        if history_find_ended_run "$command" "$run_id"; then
+            case "$action" in
+                REMOVED) history_add_ended_run_counts 1 0 0 0 0 0 0 ;;
+                TRASHED) history_add_ended_run_counts 0 1 0 0 0 0 0 ;;
+                SKIPPED) history_add_ended_run_counts 0 0 1 0 0 0 0 ;;
+                FAILED) history_add_ended_run_counts 0 0 0 1 0 0 0 ;;
+                TASK_FAILED) history_add_ended_run_counts 0 0 0 0 1 0 0 ;;
+                REBUILT) history_add_ended_run_counts 0 0 0 0 0 1 0 ;;
+                *) history_add_ended_run_counts 0 0 0 0 0 0 1 ;;
+            esac
+            return 0
+        fi
         history_start_session "$command" "$timestamp" 0 "$run_id"
     fi
 
@@ -481,6 +534,8 @@ history_parse_operation_line() {
 
 history_reset_sessions() {
     history_reset_active_session
+    HISTORY_LATE_INDEX=""
+    HISTORY_ENDED_KEYS=""
     HISTORY_PARKED_SESSIONS=()
     HISTORY_PARKED_KEYS=""
     HISTORY_PARKED_UNMARKED=0
@@ -511,44 +566,197 @@ history_reset_deletions() {
     HISTORY_DELETE_PATHS=()
 }
 
+# Add a coalesced run of operation records to the active session. Every record
+# in the run had the identity of the operation line just before it, which made
+# that identity active, so this is what history_record_operation would add.
+history_add_operation_counts() {
+    if [[ -n "$HISTORY_LATE_INDEX" ]]; then
+        # shellcheck disable=SC2086  # intentional word splitting of digits
+        history_add_ended_run_counts $1
+        return 0
+    fi
+    [[ -n "$HISTORY_ACTIVE_COMMAND" ]] || return 0
+    # Seven decimal counts printed by awk; split them without a here-string,
+    # which costs Bash 3.2 a temporary file per call.
+    # shellcheck disable=SC2086  # intentional word splitting of digits
+    set -- $1
+    local removed=$1 trashed=$2 skipped=$3 failed=$4 failed_tasks=$5 rebuilt=$6 other=$7
+    HISTORY_ACTIVE_REMOVED=$((HISTORY_ACTIVE_REMOVED + removed))
+    HISTORY_ACTIVE_TRASHED=$((HISTORY_ACTIVE_TRASHED + trashed))
+    HISTORY_ACTIVE_SKIPPED=$((HISTORY_ACTIVE_SKIPPED + skipped))
+    HISTORY_ACTIVE_FAILED=$((HISTORY_ACTIVE_FAILED + failed))
+    HISTORY_ACTIVE_FAILED_TASKS=$((HISTORY_ACTIVE_FAILED_TASKS + failed_tasks))
+    HISTORY_ACTIVE_REBUILT=$((HISTORY_ACTIVE_REBUILT + rebuilt))
+    HISTORY_ACTIVE_OTHER=$((HISTORY_ACTIVE_OTHER + other))
+    HISTORY_ACTIVE_OPERATIONS=$((HISTORY_ACTIVE_OPERATIONS + removed + trashed + skipped + failed + failed_tasks + rebuilt + other))
+}
+
+# One awk pass shrinks the log before the Bash parser sees it, since a log
+# near its 5MB rotation took seconds line by line. Lines no parser accepts
+# (neither "[" nor a session marker prefix) are dropped. A run of canonical
+# operation lines, "[time] [identity] ACTION ...", with one valid identity is
+# kept as its first line ("L" + line) followed by one "C" record of per-action
+# counts for the rest. Every other line passes through unchanged as "L" + line.
+# Canonical means neither bracket holds "]" or a byte above 127, so the Bash
+# parser splits it the same way awk does in every locale.
+history_condense_operations_log() {
+    LC_ALL=C awk '
+        function valid_identity(field, p) {
+            p = index(field, " run=")
+            if (p == 0) return field != ""
+            if (p == 1) return 0
+            return substr(field, p + 5) ~ /^[A-Za-z0-9._-]+$/
+        }
+        function flush() {
+            if (pending) printf "C%d %d %d %d %d %d %d\n", n_removed, n_trashed, n_skipped, n_failed, n_task_failed, n_rebuilt, n_other
+            pending = 0
+            n_removed = n_trashed = n_skipped = n_failed = n_task_failed = n_rebuilt = n_other = 0
+        }
+        function pass(line) {
+            flush()
+            run_identity = ""
+            print "L" line
+        }
+        {
+            line = $0
+            if (substr(line, 1, 1) != "[") {
+                if (substr(line, 1, 13) == "# ========== ") pass(line)
+                next
+            }
+            if (line !~ /^\[[^]]+\] \[[^]]+\] [^ ]/) {
+                pass(line)
+                next
+            }
+            rest = substr(line, index(line, "]") + 3)
+            field = substr(rest, 1, index(rest, "]") - 1)
+            if (!valid_identity(field)) {
+                pass(line)
+                next
+            }
+            # awk splits bytes; Bash splits characters of the user locale, where
+            # a "]" byte can be the tail of a GBK or Shift-JIS character. Only a
+            # prefix of plain ASCII is split the same way by both.
+            if (substr(line, 1, index(line, "]") + 2 + length(field)) ~ /[\200-\377]/) {
+                pass(line)
+                next
+            }
+            if (field != run_identity) {
+                pass(line)
+                run_identity = field
+                next
+            }
+            action = substr(rest, index(rest, "]") + 2)
+            space = index(action, " ")
+            if (space > 0) action = substr(action, 1, space - 1)
+            if (action == "REMOVED") n_removed++
+            else if (action == "TRASHED") n_trashed++
+            else if (action == "SKIPPED") n_skipped++
+            else if (action == "FAILED") n_failed++
+            else if (action == "TASK_FAILED") n_task_failed++
+            else if (action == "REBUILT") n_rebuilt++
+            else n_other++
+            pending = 1
+        }
+        END { flush() }
+    '
+}
+
 history_load_operations() {
     local log_file="$1"
-    local line
+    local line condensed
 
     history_reset_sessions
 
-    [[ -f "$log_file" ]] || return 0
+    [[ -f "$log_file" || -f "$log_file.old" ]] || return 0
 
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        history_parse_session_start "$line" && continue
-        history_parse_session_end "$line" && continue
-        history_parse_operation_line "$line" && continue
-    done < "$log_file"
+    # rotate_log_once moves the log to .old once it passes 5 MB, so the
+    # recent sessions, and the start of one still running, are read from
+    # there first. `awk 1` ends each file's last line, so the two files never
+    # join into one line. An unreadable file reads as empty, as the line
+    # loop's redirect did, without dropping the other one.
+    local part
+    condensed=$(
+        for part in "$log_file.old" "$log_file"; do
+            [[ -f "$part" ]] || continue
+            awk 1 "$part" || true
+        done | history_condense_operations_log
+    ) || condensed=""
+    while IFS= read -r line; do
+        case "$line" in
+            L*)
+                line="${line#L}"
+                history_parse_session_start "$line" && continue
+                history_parse_session_end "$line" && continue
+                history_parse_operation_line "$line" && continue
+                ;;
+            C*) history_add_operation_counts "${line#C}" ;;
+        esac
+    done <<< "$condensed"
 
     history_finish_all_sessions
 }
 
+# Append to history_load_deletions' ring, sharing its next slot across files.
+history_read_deletion_rows() {
+    local timestamp="" mode size_kb status path
+    while IFS=$'\t' read -r timestamp mode size_kb status path || [[ -n "${timestamp:-}" ]]; do
+        if [[ -z "${timestamp:-}" || -z "${mode:-}" || -z "${status:-}" ]]; then
+            # A skipped row in the suffix may hide an older valid record.
+            [[ "$1" == full ]] || return 1
+            continue
+        fi
+        HISTORY_DELETE_TIMESTAMPS[next]="$timestamp"
+        HISTORY_DELETE_MODES[next]="$mode"
+        HISTORY_DELETE_SIZE_KB[next]="${size_kb:-unknown}"
+        HISTORY_DELETE_STATUSES[next]="$status"
+        HISTORY_DELETE_PATHS[next]="${path:-}"
+        next=$((next + 1))
+        if [[ "$next" -eq "$limit" ]]; then
+            next=0
+        fi
+    done
+    return 0
+}
+
 history_load_deletions() {
     local log_file="$1"
-    local line timestamp mode size_kb status path
+    local limit="${2:-0}" next part recent source
 
-    history_reset_deletions
+    # Each file can contribute at most limit rows. Try its suffix first, then
+    # restart from scratch if tail fails or a malformed row consumed a slot.
+    for source in suffix full; do
+        [[ "$source" == full || "$limit" -gt 0 ]] || continue
+        history_reset_deletions
+        next=0
+        for part in "$log_file.old" "$log_file"; do
+            [[ -f "$part" && ! -L "$part" ]] || continue
+            mole_file_openable "$part" || continue
+            if [[ "$source" == full ]]; then
+                { history_read_deletion_rows full < "$part"; } 2> /dev/null || true
+                continue
+            fi
+            # Preserve blank trailing rows through command substitution.
+            recent=$(tail -n "$limit" 2> /dev/null < "$part" && printf .) || continue 2
+            recent=${recent%.}
+            [[ -n "$recent" ]] || continue
+            history_read_deletion_rows suffix <<< "${recent%$'\n'}" || continue 2
+        done
+        break
+    done
 
-    [[ -f "$log_file" ]] || return 0
-
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        [[ -z "$line" ]] && continue
-        IFS=$'\t' read -r timestamp mode size_kb status path <<< "$line"
-        [[ -n "${timestamp:-}" && -n "${mode:-}" && -n "${status:-}" ]] || continue
-        HISTORY_DELETE_TIMESTAMPS+=("$timestamp")
-        HISTORY_DELETE_MODES+=("$mode")
-        HISTORY_DELETE_SIZE_KB+=("${size_kb:-unknown}")
-        HISTORY_DELETE_STATUSES+=("$status")
-        HISTORY_DELETE_PATHS+=("${path:-}")
-    done < "$log_file"
+    # A partially overwritten ring starts at the next write slot. Callers and
+    # both renderers expect the retained rows in their original file order.
+    if [[ "$next" -gt 0 && "${#HISTORY_DELETE_TIMESTAMPS[@]}" -eq "$limit" ]]; then
+        HISTORY_DELETE_TIMESTAMPS=("${HISTORY_DELETE_TIMESTAMPS[@]:next}" "${HISTORY_DELETE_TIMESTAMPS[@]:0:next}")
+        HISTORY_DELETE_MODES=("${HISTORY_DELETE_MODES[@]:next}" "${HISTORY_DELETE_MODES[@]:0:next}")
+        HISTORY_DELETE_SIZE_KB=("${HISTORY_DELETE_SIZE_KB[@]:next}" "${HISTORY_DELETE_SIZE_KB[@]:0:next}")
+        HISTORY_DELETE_STATUSES=("${HISTORY_DELETE_STATUSES[@]:next}" "${HISTORY_DELETE_STATUSES[@]:0:next}")
+        HISTORY_DELETE_PATHS=("${HISTORY_DELETE_PATHS[@]:next}" "${HISTORY_DELETE_PATHS[@]:0:next}")
+    fi
 }
 
 history_join_counts() {
+    local result_var="$7"
     local -a parts=()
     local removed="$1"
     local trashed="$2"
@@ -565,7 +773,7 @@ history_join_counts() {
     [[ "$other" -gt 0 ]] && parts+=("other $other")
 
     if [[ ${#parts[@]} -eq 0 ]]; then
-        printf 'no file actions'
+        printf -v "$result_var" 'no file actions'
         return 0
     fi
 
@@ -575,7 +783,7 @@ history_join_counts() {
         output+=", ${parts[$idx]}"
         idx=$((idx + 1))
     done
-    printf '%s' "$output"
+    printf -v "$result_var" '%s' "$output"
 }
 
 history_size_label() {
@@ -591,6 +799,12 @@ history_size_label() {
 history_json_escape() {
     local value="${1:-}"
     local LC_ALL=C
+
+    if [[ "$value" != *[![:print:]]* && "$value" != *[\"\\]* ]]; then
+        printf '%s' "$value"
+        return
+    fi
+
     local char code idx width offset byte second_min second_max
 
     idx=0
@@ -721,7 +935,7 @@ history_render_text() {
             _mole_escape_log_value started "$started"
             _mole_escape_log_value ended "$ended"
             _mole_escape_log_value size "$size"
-            count_text=$(history_join_counts "$removed" "$trashed" "$skipped" "$failed" "$rebuilt" "$other")
+            history_join_counts "$removed" "$trashed" "$skipped" "$failed" "$rebuilt" "$other" count_text
             if [[ "$failed_tasks" -gt 0 ]]; then
                 count_text+=", $failed_tasks optimize tasks failed"
             fi

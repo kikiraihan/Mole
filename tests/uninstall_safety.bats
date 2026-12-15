@@ -606,8 +606,9 @@ EOF
 }
 
 @test "uninstall keeps cache-resident user data out of automatic removal" {
-	# Raycast keeps clipboard-history images and Mullvad Browser its profile
-	# root under ~/Library/Caches; both become opt-in rows like Spotify.
+	# Raycast keeps clipboard-history images, Mullvad Browser its profile root
+	# and Buzz its Whisper models, plugins and user CSS under ~/Library/Caches;
+	# all become opt-in rows like Spotify.
 	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
 set -euo pipefail
 source "$PROJECT_ROOT/lib/uninstall/review.sh"
@@ -615,11 +616,14 @@ for kept in \
     "$HOME/Library/Caches/com.raycast.macos" \
     "$HOME/Library/Caches/com.raycast.macos/Clipboard" \
     "$HOME/Library/Caches/MullvadBrowser" \
+    "$HOME/Library/Caches/Buzz" \
+    "$HOME/Library/Caches/Buzz/models" \
     "$HOME/Library/Caches/com.spotify.client"; do
     if _uninstall_disposable_leftover "$kept"; then echo "automatic: $kept"; exit 1; fi
 done
 _uninstall_disposable_leftover "$HOME/Library/Caches/com.example.app" || exit 1
 _uninstall_disposable_leftover "$HOME/Library/Caches/com.raycast.macosx" || exit 1
+_uninstall_disposable_leftover "$HOME/Library/Caches/Buzzword" || exit 1
 EOF
 	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
 }
@@ -1286,7 +1290,7 @@ EOF
 }
 
 @test "a new owner after the app move preserves defaults helpers and full container bytes" {
-    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_NO_AUTH=1 MOLE_UNINSTALL_MODE=1 MOLE_DELETE_MODE=trash /bin/bash --noprofile --norc <<'EOF'
+    run env HOME="$HOME" MOLE_HAS_FDA=1 PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_NO_AUTH=1 MOLE_UNINSTALL_MODE=1 MOLE_DELETE_MODE=trash /bin/bash --noprofile --norc <<'EOF'
 set -euo pipefail
 source "$PROJECT_ROOT/lib/uninstall/batch.sh"
 run_with_timeout() { shift; "$@"; }
@@ -1355,13 +1359,17 @@ remove_login_item() { :; }
 force_kill_app() { :; }
 stop_inline_spinner() { :; }
 bootout_login_item_helpers() { :; }
-for outcome in denied emptied; do
+for run in denied:1 emptied:1 denied:0 emptied:0; do
+    outcome="${run%:*}"
+    export MOLE_HAS_FDA="${run#*:}"
     rm -rf "$data" "$HOME/removed-fixture.app"
     mkdir -p "$selected/Contents" "$data/Data/Library/Application Support/SodaMusic/LunaCacheV2"
     printf '%s\n' '<plist><dict><key>CFBundleIdentifier</key><string>com.soda.music</string></dict></plist>' > "$selected/Contents/Info.plist"
     printf 'container metadata\n' > "$data/.com.apple.containermanagerd.metadata.plist"
     head -c 65536 /dev/zero > "$data/Data/Library/Application Support/SodaMusic/LunaCacheV2/track"
     container_kb=$(du -skP "$data" | awk '{print $1}')
+    # Without the grant the plan never measured the container.
+    [[ "$MOLE_HAS_FDA" == 1 ]] || container_kb=0
     encoded=$(printf '%s' "$data" | base64 | tr -d '\n')
     fields=(Soda "$selected" com.soda.music "$((1000 + container_kb))" "$encoded" '' false false false '' '' '' '' none x com.soda.music '' x)
     IFS='|' detail="${fields[*]}"; unset IFS
@@ -1450,6 +1458,7 @@ verdict same_id_any_case com.Foo.Bar COM.FOO.BAR /A/Foo.app /A/Other.app
 verdict channel_name_any_case com.a.x com.b.y "/A/Zed Nightly.app" /A/ZED.app
 verdict suffix_strip_is_case_sensitive com.a.x com.b.y "/A/Zed nightly.app" /A/Zed.app
 verdict unrelated com.a.x com.b.y /A/Alpha.app /A/Beta.app
+verdict release_number_name com.a.x com.b.y "/A/Alfred 4.app" "/A/Alfred 5.app"
 verdict one_letter_names com.a.x com.b.y /A/X.app /A/x.app
 rc=0
 uninstall_live_bundle_has_other_install com.example.selected "$selected" || rc=$?
@@ -1473,6 +1482,7 @@ EOF
     [[ "$output" == *"channel_name_any_case=shared"* ]] || { echo "$output"; return 1; }
     [[ "$output" == *"suffix_strip_is_case_sensitive=open"* ]] || { echo "$output"; return 1; }
     [[ "$output" == *"unrelated=open"* && "$output" == *"one_letter_names=open"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"release_number_name=shared"* ]] || { echo "$output"; return 1; }
     [[ "$output" == *"scan_rc=1"* && "$output" == *"rows_rc=1"* && "$output" == *"names=[]"* ]] || { echo "$output"; return 1; }
     [[ "$output" == *"scan_with_sibling_rc=0"* ]] || { echo "$output"; return 1; }
     [[ "$output" == *"tr_execs=0"* ]] || { echo "$output"; return 1; }
@@ -1618,6 +1628,24 @@ EOF
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
 }
 
+@test "uninstall inventory leaves out the apps of another macOS installation (#2139)" {
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/uninstall.sh"
+volumes="$HOME/volumes"
+_MOLE_UNINSTALL_LIVE_VOLUMES_ROOT="$volumes"
+mkdir -p "$volumes/Apps Disk/Applications" \
+    "$volumes/Sequoia/Applications" "$volumes/Sequoia/System/Library/CoreServices" \
+    "$volumes/Sequoia - Data/Applications" "$volumes/Sequoia - Data/private/var/db/dslocal"
+: > "$volumes/Sequoia/System/Library/CoreServices/SystemVersion.plist"
+dirs=$(uninstall_print_app_search_dirs)
+printf '%s\n' "$dirs"
+printf '%s\n' "$dirs" | grep -Fx "$volumes/Apps Disk/Applications" > /dev/null || exit 1
+if printf '%s\n' "$dirs" | grep -F "$volumes/Sequoia" > /dev/null; then exit 1; fi
+EOF
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
 @test "PlayCover inventory reads flat bundle metadata and invalidates its cache (#1715)" {
 	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc <<'EOF'
 set -euo pipefail
@@ -1673,6 +1701,54 @@ EOF2
     [[ "$output" == *"LISTED=~/Applications/Foo.app"* ]] || { echo "$output"; return 1; }
     [[ "$output" == *"LISTED=~/Applications/.Helper.app"* ]] || { echo "$output"; return 1; }
     [[ "$output" != *".foo-update"* ]] || { echo "$output"; return 1; }
+}
+
+@test "an old app copy in Foundation's item-replacement folder is not listed in any locale" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc <<'EOF2'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/uninstall.sh"
+root="$HOME/Applications"
+# Spanish written decomposed, as a directory listing returns it.
+es=$(printf '(%s está guardando un documento…)' Sparkle | /usr/bin/iconv -f UTF-8 -t UTF-8-MAC)
+mkdir -p "$root/WhatsApp.app/Contents" \
+    "$root/(A Document Being Saved By Sparkle)/WhatsApp.app/Contents" \
+    "$root/(A Document Being Saved By Sparkle 2)/Old.app/Contents" \
+    "$root/（Sparkle正在保存文稿）/Old.app/Contents" \
+    "$root/$es/Old.app/Contents" \
+    "$root/(Not Being Saved)/Kept.app/Contents" "$root/（不是）/Kept.app/Contents"
+# The decomposed name reached the disk as written (U+0301 is CC 81).
+ls "$root" | LC_ALL=C grep -q $'\xcc\x81' || { echo "no decomposed name on disk"; exit 1; }
+uninstall_print_app_paths_with_mtime "$root" | awk -F '\t' '{ print "LISTED=" $NF }' | sed "s#$HOME#~#"
+uninstall_print_app_search_dirs() { printf '%s\n' "$root"; }
+pkg_receipt_nonstandard_app_paths() { :; }
+uninstall_app_inventory_fingerprint | awk -F '|' '{ print "INVENTORY=" $1 }' | sed "s#$HOME#~#"
+EOF2
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    local kind
+    for kind in LISTED INVENTORY; do
+        [[ "$output" == *"$kind=~/Applications/WhatsApp.app"* ]] || { echo "$output"; return 1; }
+        [[ "$output" == *"$kind=~/Applications/(Not Being Saved)/Kept.app"* ]] || { echo "$output"; return 1; }
+        [[ "$output" == *"$kind=~/Applications/（不是）/Kept.app"* ]] || { echo "$output"; return 1; }
+    done
+    [[ "$output" != *"Being Saved By"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"正在保存文稿"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"guardando"* ]] || { echo "$output"; return 1; }
+}
+
+@test "item-replacement folder names come from the system's Document.loctable" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc <<'EOF2'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/uninstall.sh"
+uninstall_load_item_replacement_globs
+printf '%s\n' "$_MOLE_ITEM_REPLACEMENT_GLOBS" | grep -c . | sed 's/^/COUNT=/'
+printf '%s\n' "$_MOLE_ITEM_REPLACEMENT_GLOBS" | grep -c '%' | sed 's/^/UNCONVERTED=/' || true
+EOF2
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    local count="${output#*COUNT=}"
+    count="${count%%$'\n'*}"
+    # 148 templates from 43 locales on macOS 27; fewer means the read broke.
+    [[ "$count" =~ ^[0-9]+$ ]] && ((count >= 80)) || { echo "$output"; return 1; }
+    [[ "$output" == *"UNCONVERTED=0"* ]] || { echo "$output"; return 1; }
 }
 
 @test "an updater staging copy does not count as a surviving sibling but a hidden app does" {
@@ -1862,6 +1938,224 @@ mole_uninstall_jetbrains_selector() {
     case "$1" in */Custom*) echo IdeaIC2026.2 ;; *) echo PyCharm2026.2 ;; esac
 }
 if uninstall_bundles_share_remnants COM.JETBRAINS.custom COM.JETBRAINS.other '/Applications/Custom IDE.app' '/Applications/Other IDE.app'; then exit 1; fi
+SH
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "a whole uninstall never runs du on another app's container without Full Disk Access" {
+	for grant in 0 1; do
+		local fixture_home="$HOME/container-du-$grant"
+		mkdir -p "$fixture_home/Applications/TestApp.app/Contents" \
+			"$fixture_home/Library/Containers/com.example.TestApp/Data" \
+			"$fixture_home/Library/Group Containers/group.com.example.TestApp/Data" \
+			"$fixture_home/Library/Caches/com.example.TestApp" \
+			"$fixture_home/du-stub"
+		cat > "$fixture_home/Applications/TestApp.app/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.TestApp</string></dict></plist>
+PLIST
+		cat > "$fixture_home/du-stub/du" <<STUB
+#!/bin/bash
+printf '%s\n' "\$*" >> "$fixture_home/du.log"
+printf '8\ttotal\n'
+STUB
+		chmod +x "$fixture_home/du-stub/du"
+		: > "$fixture_home/du.log"
+
+		run env HOME="$fixture_home" PROJECT_ROOT="$PROJECT_ROOT" GRANT="$grant" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/uninstall/batch.sh"
+source "$PROJECT_ROOT/tests/helpers/uninstall.bash"
+mole_test_isolate_uninstall_inventory
+PATH="$HOME/du-stub:$PATH"
+export MOLE_HAS_FDA="$GRANT"
+brew() { :; }
+app_bundle="$HOME/Applications/TestApp.app"
+# Every leftover survives its removal, so the post-removal measurement runs.
+mole_delete() {
+	[[ "$1" != "$app_bundle" ]] || mv "$app_bundle" "$HOME/removed-app-fixture"
+	return 0
+}
+remove_file_list() { printf '0\n'; return 0; }
+request_sudo_access() { return 0; }
+start_inline_spinner() { :; }
+stop_inline_spinner() { :; }
+enter_alt_screen() { :; }
+leave_alt_screen() { :; }
+hide_cursor() { :; }
+show_cursor() { :; }
+remove_apps_from_dock() { :; }
+pgrep() { return 1; }
+pkill() { return 0; }
+sudo() { return 0; }
+selected_apps=("0|$app_bundle|TestApp|com.example.TestApp|0|Never")
+files_cleaned=0
+total_items=0
+total_size_cleaned=0
+drain_pending_input() { :; }
+# The container is personal data, so the review has to select it.
+paginated_multi_select() { MOLE_SELECTION_RESULT="0,1"; }
+printf 'd\n' | MOLE_TEST_MODE=1 batch_uninstall_applications
+EOF
+		[ "$status" -eq 0 ] || { printf 'grant %s exit %s\n%s\n' "$grant" "$status" "$output"; return 1; }
+		grep -qF "Library/Caches/com.example.TestApp" "$fixture_home/du.log" || {
+			cat "$fixture_home/du.log"
+			return 1
+		}
+		if [[ "$grant" == 0 ]]; then
+			if grep -F "Library/Containers" "$fixture_home/du.log"; then return 1; fi
+		else
+			grep -qF "Library/Containers/com.example.TestApp" "$fixture_home/du.log" || {
+				cat "$fixture_home/du.log"
+				return 1
+			}
+		fi
+	done
+}
+
+@test "a PlayCover app inside its container is not measured without Full Disk Access" {
+	local app="$HOME/Library/Containers/io.playcover.PlayCover/Applications/com.example.game.app"
+	mkdir -p "$app/Contents" "$HOME/playcover-du"
+	cat > "$HOME/playcover-du/du" <<STUB
+#!/bin/bash
+printf '%s\n' "\$*" >> "$HOME/playcover-du.log"
+printf '8\t%s\n' "\${@: -1}"
+STUB
+	chmod +x "$HOME/playcover-du/du"
+	: > "$HOME/playcover-du.log"
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" APP="$app" MOLE_TEST_MODE=1 /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+PATH="$HOME/playcover-du:$PATH"
+mdls() { return 1; }
+sed_src=$(/usr/bin/sed -n "/^uninstall_inline_du_size_kb() {/,/^}/p" "$PROJECT_ROOT/bin/uninstall.sh")
+eval "$sed_src"
+MOLE_UNINSTALL_INLINE_DU_SIZE_TIMEOUT_SEC=5
+export MOLE_HAS_FDA=0
+[[ "$(uninstall_inline_du_size_kb "$APP")" == 0 ]] || exit 1
+[[ ! -s "$HOME/playcover-du.log" ]] || exit 2
+export MOLE_HAS_FDA=1
+[[ "$(uninstall_inline_du_size_kb "$APP")" == 8 ]] || exit 3
+grep -qF "$APP" "$HOME/playcover-du.log" || exit 4
+EOF
+	[ "$status" -eq 0 ] || { printf 'exit %s\n%s\n' "$status" "$output"; return 1; }
+}
+
+@test "embedded bundle ids include a helper app under Contents/Preferences (#2027)" {
+	app="$HOME/Applications/Alfred 4.app"
+	helper="$app/Contents/Preferences/Alfred Preferences.app/Contents"
+	mkdir -p "$helper"
+	cat > "$helper/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.runningwithcrayons.Alfred-Preferences</string>
+</dict>
+</plist>
+PLIST
+
+	result="$(
+		HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/uninstall/batch.sh"
+_mole_uninstall_embedded_bundle_ids "$HOME/Applications/Alfred 4.app" com.runningwithcrayons.Alfred
+SCRIPT
+	)"
+
+	[[ "$result" == *"com.runningwithcrayons.Alfred-Preferences"* ]]
+}
+
+@test "uninstall warns about a driver extension left behind, not only a system extension (#2131)" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'SH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/uninstall/batch.sh"
+root=$(mktemp -d "$HOME/system-extensions.XXXXXX")
+mkdir -p "$root/1111/com.logi.ghub.hidfilter.dext" "$root/2222/com.logi.ghub.audiooverride.dext" \
+    "$root/3333/com.example.camera.extension.systemextension" "$root/4444/com.logi.ghubx.hidfilter.dext"
+_uninstall_leaves_system_extension com.logi.ghub "$root" || { echo "dext missed"; exit 1; }
+_uninstall_leaves_system_extension com.example.camera "$root" || { echo "systemextension missed"; exit 1; }
+# A longer id is another product, and a name is not a bundle id.
+! _uninstall_leaves_system_extension com.logi.ghu "$root" || { echo "prefix matched"; exit 1; }
+! _uninstall_leaves_system_extension com.other.app "$root" || { echo "unrelated matched"; exit 1; }
+! _uninstall_leaves_system_extension ghub "$root" || { echo "bare name matched"; exit 1; }
+rm -rf "$root/1111" "$root/2222"
+! _uninstall_leaves_system_extension com.logi.ghub "$root" || { echo "ghubx counted as ghub"; exit 1; }
+! _uninstall_leaves_system_extension com.logi.ghub "$root/missing" || { echo "missing root matched"; exit 1; }
+SH
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "Finder alias probe lists an alias pointing into the outgoing bundle and marks it disposable" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_MODE=1 /bin/bash --noprofile --norc << 'SH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/core/app_protection.sh"
+source "$PROJECT_ROOT/lib/uninstall/review.sh"
+
+sys_apps="$HOME/TestApps"
+mkdir -p "$sys_apps/DoubaoWork.app/Contents/Helpers/DoubaoBrowser.app" "$sys_apps/OtherApp.app"
+alias_in="$sys_apps/DoubaoBrowserAlias.app"
+alias_out="$sys_apps/OtherAlias.app"
+alias_self="$sys_apps/SelfAlias.app"
+
+/usr/bin/osascript -l JavaScript - "$sys_apps/DoubaoWork.app/Contents/Helpers/DoubaoBrowser.app" "$alias_in" "$sys_apps/OtherApp.app" "$alias_out" "$sys_apps/DoubaoWork.app" "$alias_self" << 'JXA'
+ObjC.import("Foundation");
+function run(argv) {
+    function makeAlias(target, dest) {
+        var data = $.NSURL.fileURLWithPath(target).bookmarkDataWithOptionsIncludingResourceValuesForKeysRelativeToURLError(1024, $(), $(), $());
+        $.NSURL.writeBookmarkDataToURLOptionsError(data, $.NSURL.fileURLWithPath(dest), 0, $());
+    }
+    makeAlias(argv[0], argv[1]);
+    makeAlias(argv[2], argv[3]);
+    makeAlias(argv[4], argv[5]);
+}
+JXA
+
+export MOLE_UNINSTALL_SYSTEM_APPS_DIR="$sys_apps"
+found=$(_mole_find_app_finder_aliases "$sys_apps/DoubaoWork.app")
+[[ "$found" == "$alias_in" ]] || { echo "unexpected aliases: $found"; exit 1; }
+_uninstall_disposable_leftover "$alias_in" || { echo "alias not classified disposable"; exit 1; }
+SH
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "find_app_files takes an alias into the bundle and keeps aliases resolved or stored outside it" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_MODE=1 /bin/bash --noprofile --norc << 'SH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/core/app_protection.sh"
+
+sys_apps="$HOME/TestApps"
+app="$sys_apps/DoubaoWork.app"
+mkdir -p "$app/Contents/Helpers/DoubaoBrowser.app" "$app/Contents/Helpers/Moved.app" "$HOME/Outside"
+ln -s "$app/Contents/Helpers/DoubaoBrowser.app" "$HOME/Outside/link.app"
+alias_in="$sys_apps/DoubaoBrowserAlias.app"
+alias_moved="$sys_apps/MovedAlias.app"
+alias_link="$sys_apps/LinkAlias.app"
+
+/usr/bin/osascript -l JavaScript - "$app/Contents/Helpers/DoubaoBrowser.app" "$alias_in" \
+    "$app/Contents/Helpers/Moved.app" "$alias_moved" "$HOME/Outside/link.app" "$alias_link" << 'JXA'
+ObjC.import("Foundation");
+function run(argv) {
+    for (var i = 0; i < argv.length; i += 2) {
+        var data = $.NSURL.fileURLWithPath(argv[i]).bookmarkDataWithOptionsIncludingResourceValuesForKeysRelativeToURLError(1024, $(), $(), $());
+        $.NSURL.writeBookmarkDataToURLOptionsError(data, $.NSURL.fileURLWithPath(argv[i + 1]), 0, $());
+    }
+}
+JXA
+# The app's helper moved out of the bundle and still exists: its alias stays.
+mv "$app/Contents/Helpers/Moved.app" "$HOME/Outside/Moved.app"
+
+export MOLE_UNINSTALL_SYSTEM_APPS_DIR="$sys_apps"
+found=$(find_app_files com.example.doubaowork DoubaoWork "$app")
+[[ "$found" == *"$alias_in"* ]] || { echo "alias into the bundle missing: $found"; exit 1; }
+[[ "$found" != *"$alias_moved"* ]] || { echo "alias whose target moved out was taken: $found"; exit 1; }
+[[ "$found" != *"$alias_link"* ]] || { echo "alias stored outside the bundle was resolved: $found"; exit 1; }
 SH
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
 }

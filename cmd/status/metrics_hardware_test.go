@@ -20,6 +20,7 @@ func TestCollectFullRunsHardwareInsideConcurrentBurst(t *testing.T) {
 		t.Skip("hardware subprocesses only run on darwin")
 	}
 	origRunCmd := runCmd
+	origOSVer := readOSProductVersionFunc
 	origCommandExists := commandExists
 	origPartitions := diskPartitionsFunc
 	origUsage := diskUsageFunc
@@ -28,6 +29,7 @@ func TestCollectFullRunsHardwareInsideConcurrentBurst(t *testing.T) {
 	origProcesses := collectProcessesFunc
 	t.Cleanup(func() {
 		runCmd = origRunCmd
+		readOSProductVersionFunc = origOSVer
 		commandExists = origCommandExists
 		diskPartitionsFunc = origPartitions
 		diskUsageFunc = origUsage
@@ -39,13 +41,13 @@ func TestCollectFullRunsHardwareInsideConcurrentBurst(t *testing.T) {
 
 	hwStarted := make(chan struct{})
 	var startOnce sync.Once
-	var swVersCalls atomic.Int32
-	runCmd = func(_ context.Context, name string, _ ...string) (string, error) {
-		if name == "sw_vers" {
-			swVersCalls.Add(1)
-			startOnce.Do(func() { close(hwStarted) })
-			return "15.0\n", nil
-		}
+	var osVerCalls atomic.Int32
+	readOSProductVersionFunc = func() (string, error) {
+		osVerCalls.Add(1)
+		startOnce.Do(func() { close(hwStarted) })
+		return "15.0", nil
+	}
+	runCmd = func(_ context.Context, _ string, _ ...string) (string, error) {
 		return "", errors.New("optional metric unavailable")
 	}
 	commandExists = func(string) bool { return false }
@@ -80,10 +82,162 @@ func TestCollectFullRunsHardwareInsideConcurrentBurst(t *testing.T) {
 	// Within the 10 minute window the cached card is reused without new probes.
 	collectProcessesFunc = func() (processSample, error) { return processSample{}, nil }
 	again, _ := collector.Collect()
-	if swVersCalls.Load() != 1 {
-		t.Fatalf("sw_vers calls = %d, want 1", swVersCalls.Load())
+	if osVerCalls.Load() != 1 {
+		t.Fatalf("readOSProductVersionFunc calls = %d, want 1", osVerCalls.Load())
 	}
 	if again.Hardware != hw {
 		t.Fatalf("cached hardware changed: %+v, want %+v", again.Hardware, hw)
+	}
+}
+
+// The SPHardware, sw_vers and SPDisplays probes run at once: each stub blocks
+// until all three have started, which a serial chain never reaches. The card
+// still carries every field from its own probe.
+func TestCollectHardwareStaticRunsProbesConcurrently(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("hardware subprocesses only run on darwin")
+	}
+	origRunCmd := runCmd
+	origOSVer := readOSProductVersionFunc
+	t.Cleanup(func() {
+		runCmd = origRunCmd
+		readOSProductVersionFunc = origOSVer
+	})
+
+	var started sync.WaitGroup
+	started.Add(3)
+	allStarted := make(chan struct{})
+	go func() { started.Wait(); close(allStarted) }()
+	var overlapped atomic.Int32
+	wait := func() {
+		started.Done()
+		select {
+		case <-allStarted:
+			overlapped.Add(1)
+		case <-time.After(900 * time.Millisecond):
+		}
+	}
+	readOSProductVersionFunc = func() (string, error) {
+		wait()
+		return "26.1", nil
+	}
+	runCmd = func(_ context.Context, name string, args ...string) (string, error) {
+		wait()
+		switch {
+		case name == "system_profiler" && len(args) == 1 && args[0] == "SPHardwareDataType":
+			return "Hardware:\n\n    Hardware Overview:\n\n      Model Name: MacBook Pro\n      Chip: Apple M5 Pro\n", nil
+		case name == "system_profiler" && len(args) == 3 && args[2] == "SPDisplaysDataType":
+			return "Graphics/Displays:\n        Displays:\n          Color LCD:\n            Resolution: 3456 x 2234 Retina\n            UI Looks like: 1728 x 1117 @ 120.00Hz\n", nil
+		}
+		return "", errors.New("unexpected command")
+	}
+
+	hw := collectHardwareStatic()
+	if overlapped.Load() != 3 {
+		t.Fatalf("%d of 3 hardware probes overlapped, want all three to run concurrently", overlapped.Load())
+	}
+	want := HardwareInfo{Model: "MacBook Pro", CPUModel: "Apple M5 Pro", OSVersion: "macOS 26.1", RefreshRate: "120Hz"}
+	if hw != want {
+		t.Fatalf("collectHardwareStatic() = %+v, want %+v", hw, want)
+	}
+}
+
+func TestCollectFullSharesSingleDisplaysProfilerRead(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("system_profiler display probe is macOS-only")
+	}
+	origRunCmd := runCmd
+	origOSVer := readOSProductVersionFunc
+	origCommandExists := commandExists
+	origPartitions := diskPartitionsFunc
+	origUsage := diskUsageFunc
+	origCPU := collectCPUFunc
+	origMemory := collectMemoryFunc
+	origProcesses := collectProcessesFunc
+	t.Cleanup(func() {
+		runCmd = origRunCmd
+		readOSProductVersionFunc = origOSVer
+		commandExists = origCommandExists
+		diskPartitionsFunc = origPartitions
+		diskUsageFunc = origUsage
+		collectCPUFunc = origCPU
+		collectMemoryFunc = origMemory
+		collectProcessesFunc = origProcesses
+	})
+	t.Setenv("HOME", t.TempDir())
+
+	readOSProductVersionFunc = func() (string, error) { return "26.1", nil }
+	var displayCalls atomic.Int32
+	runCmd = func(_ context.Context, name string, args ...string) (string, error) {
+		switch {
+		case name == "system_profiler" && len(args) >= 2 && args[0] == "-json" && args[1] == "SPDisplaysDataType":
+			displayCalls.Add(1)
+			return `{
+				"SPDisplaysDataType": [{
+					"_name": "Apple M2",
+					"spdisplays_vendor": "sppci_vendor_Apple",
+					"spdisplays_metal": "spdisplays_metal3",
+					"sppci_cores": "10",
+					"spdisplays_ndrvs": [{
+						"_spdisplays_resolution": "1440 x 932 @ 120.00Hz"
+					}]
+				}]
+			}`, nil
+		case name == "system_profiler" && len(args) == 1 && args[0] == "SPHardwareDataType":
+			return "Hardware:\n    Model Name: MacBook Pro\n    Chip: Apple M2\n", nil
+		}
+		return "", errors.New("optional probe skipped")
+	}
+	commandExists = func(name string) bool { return name == "system_profiler" }
+	diskPartitionsFunc = func(bool) ([]disk.PartitionStat, error) {
+		return []disk.PartitionStat{{Device: "/dev/disk3s1", Mountpoint: "/", Fstype: "apfs"}}, nil
+	}
+	diskUsageFunc = func(string) (*disk.UsageStat, error) {
+		return &disk.UsageStat{Total: 2 << 30, Used: 1 << 30, Free: 1 << 30, UsedPercent: 50}, nil
+	}
+	collectCPUFunc = func() (CPUStatus, error) { return CPUStatus{LogicalCPU: 8}, nil }
+	collectMemoryFunc = func() (MemoryStatus, error) { return MemoryStatus{Total: 8 << 30}, nil }
+	collectProcessesFunc = func() (processSample, error) { return processSample{}, nil }
+
+	collector := NewCollector(ProcessWatchOptions{})
+	snapshot, _ := collector.Collect()
+
+	if got := displayCalls.Load(); got != 1 {
+		t.Fatalf("SPDisplaysDataType system_profiler calls = %d, want 1", got)
+	}
+	if snapshot.Hardware.RefreshRate != "120Hz" {
+		t.Fatalf("Hardware.RefreshRate = %q, want 120Hz", snapshot.Hardware.RefreshRate)
+	}
+	if len(snapshot.GPU) != 1 || snapshot.GPU[0].Name != "Apple M2" || snapshot.GPU[0].CoreCount != 10 {
+		t.Fatalf("GPU = %+v, want Apple M2 with 10 cores", snapshot.GPU)
+	}
+}
+
+func TestCollectHardwareStaticUsesNativeSysctlOSVersionWithoutSubprocess(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("hardware probes only run on darwin")
+	}
+	origRunCmd := runCmd
+	origOSVer := readOSProductVersionFunc
+	t.Cleanup(func() {
+		runCmd = origRunCmd
+		readOSProductVersionFunc = origOSVer
+	})
+
+	var swVersCalls atomic.Int32
+	runCmd = func(_ context.Context, name string, _ ...string) (string, error) {
+		if name == "sw_vers" {
+			swVersCalls.Add(1)
+		}
+		return "", errors.New("optional metric unavailable")
+	}
+	readOSProductVersionFunc = func() (string, error) { return "26.2", nil }
+
+	hw := collectHardwareStatic()
+	if hw.OSVersion != "macOS 26.2" {
+		t.Fatalf("OSVersion = %q, want %q", hw.OSVersion, "macOS 26.2")
+	}
+	if swVersCalls.Load() != 0 {
+		t.Fatalf("sw_vers called %d times, want 0", swVersCalls.Load())
 	}
 }

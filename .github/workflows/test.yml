@@ -46,7 +46,7 @@ jobs:
         run: brew install bats-core shellcheck coreutils parallel fd
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
 
@@ -57,7 +57,9 @@ jobs:
           # call while still leaving several times the local measurement.
           MOLE_PERF_BYTES_TO_HUMAN_LIMIT_MS: "1000"
           MOLE_PERF_NORMALIZE_PATHS_LIMIT_MS: "10000"
-          MOLE_TEST_JOBS: "6"
+          # Hosted macos-26 has 3 vCPUs; 4 workers overlap I/O waits without
+          # 2x fork-lock thrashing when heavy suites start concurrently via LPT.
+          MOLE_TEST_JOBS: "4"
           # Emits a "Slowest test files" table at the end of the run. Parallel
           # TAP output cannot be attributed to a file, so without this a single
           # slow file that sets the whole job's wall clock stays invisible.
@@ -107,7 +109,7 @@ jobs:
         run: brew install bats-core coreutils
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
 
