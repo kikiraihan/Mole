@@ -318,6 +318,18 @@ record_dry_run_cleanup_target() {
                 return "$sqlite_state"
             fi
         fi
+        if declare -F _mole_incomplete_download_open_state > /dev/null 2>&1 &&
+            { _mole_is_incomplete_download_path "$path" || _mole_is_electron_updater_cache_dir "$path"; }; then
+            local download_open_state=0
+            _mole_incomplete_download_open_state "$path" || download_open_state=$?
+            if [[ $download_open_state -eq 0 || $download_open_state -eq 2 ]]; then
+                return 1
+            fi
+            if mole_rc_timeout_or_signal "$download_open_state"; then
+                _mole_record_clean_cancellation "$download_open_state"
+                return "$download_open_state"
+            fi
+        fi
     fi
 
     if [[ -z "${CLEAN_PREVIEW_LEDGER_FILE:-}" || ! -f "$CLEAN_PREVIEW_LEDGER_FILE" ]]; then
@@ -591,6 +603,10 @@ read_clean_sudo_password_remainder() {
         IFS= read -r -s remainder || true
     fi
 
+    # Strip trailing CR and bracketed-paste end marker if the user pasted.
+    remainder="${remainder%$'\r'}"
+    remainder="${remainder%$'\x1b[201~'}"
+    remainder="${remainder%$'\r'}"
     printf -v "$__remainder_var" '%s' "$remainder"
 }
 
@@ -642,9 +658,19 @@ prompt_for_system_clean() {
                 echo -e "${GREEN}${ICON_SUCCESS}${NC} Admin access granted"
                 echo ""
             else
-                SYSTEM_CLEAN=false
-                echo ""
-                echo -e "${YELLOW}Authentication failed${NC}, continuing with user-level cleanup"
+                unset typed_password password_remainder
+                # Direct first-key input can miss on a typo, first-char backspace,
+                # or pasted escape wrapper while sudo -S hides stderr; hand off to
+                # native sudo -v for standard retries, Touch ID, and real errors.
+                if ensure_sudo_session "System cleanup requires admin access"; then
+                    SYSTEM_CLEAN=true
+                    echo -e "${GREEN}${ICON_SUCCESS}${NC} Admin access granted"
+                    echo ""
+                else
+                    SYSTEM_CLEAN=false
+                    echo ""
+                    echo -e "${YELLOW}Authentication failed${NC}, continuing with user-level cleanup"
+                fi
             fi
             unset typed_password password_remainder
             break

@@ -73,10 +73,10 @@ var getDarwinStaticHostMeta = sync.OnceValue(func() darwinStaticHostMeta {
 	}
 })
 
-func collectDarwinHostInfo() *host.InfoStat {
+func collectDarwinHostInfo(countProcs bool) *host.InfoStat {
 	meta := getDarwinStaticHostMeta()
 	if meta.platformVersion == "" {
-		return collectGopsutilHostInfo()
+		return collectGopsutilHostInfo(countProcs)
 	}
 
 	var uptime uint64
@@ -87,7 +87,12 @@ func collectDarwinHostInfo() *host.InfoStat {
 		}
 	}
 
-	procs := countDarwinProcs()
+	// Counting copies the kernel's whole process table, about 600 KB on a
+	// Mac running 900 processes, so it runs only when the count is reported.
+	var procs uint64
+	if countProcs {
+		procs = countDarwinProcs()
+	}
 
 	return &host.InfoStat{
 		Hostname:        meta.hostname,
@@ -98,7 +103,59 @@ func collectDarwinHostInfo() *host.InfoStat {
 	}
 }
 
+var (
+	darwinProcsMu  sync.Mutex
+	darwinProcsBuf []byte
+)
+
 func countDarwinProcs() uint64 {
+	mib := [4]int32{1 /* CTL_KERN */, 14 /* KERN_PROC */, 0 /* KERN_PROC_ALL */, 0}
+	kinfoSize := unsafe.Sizeof(unix.KinfoProc{})
+
+	darwinProcsMu.Lock()
+	defer darwinProcsMu.Unlock()
+
+	for range 4 {
+		if len(darwinProcsBuf) == 0 {
+			var needed uintptr
+			// #nosec G103 -- sysctl(KERN_PROC_ALL) requires raw pointer arguments
+			_, _, errno := unix.Syscall6(
+				unix.SYS___SYSCTL,
+				uintptr(unsafe.Pointer(&mib[0])),
+				uintptr(len(mib)),
+				0,
+				uintptr(unsafe.Pointer(&needed)),
+				0,
+				0,
+			)
+			if errno != 0 || needed == 0 {
+				break
+			}
+			// Grow with slack so steady-state ticks reuse without reallocating.
+			darwinProcsBuf = make([]byte, needed+kinfoSize*32)
+		}
+
+		needed := uintptr(len(darwinProcsBuf))
+		// #nosec G103 -- sysctl(KERN_PROC_ALL) writes into the caller-owned byte buffer
+		_, _, errno := unix.Syscall6(
+			unix.SYS___SYSCTL,
+			uintptr(unsafe.Pointer(&mib[0])),
+			uintptr(len(mib)),
+			uintptr(unsafe.Pointer(&darwinProcsBuf[0])),
+			uintptr(unsafe.Pointer(&needed)),
+			0,
+			0,
+		)
+		if errno == 0 {
+			return uint64(needed / kinfoSize)
+		}
+		if errno == unix.ENOMEM {
+			darwinProcsBuf = nil
+			continue
+		}
+		break
+	}
+
 	procs, err := unix.SysctlKinfoProcSlice("kern.proc.all")
 	if err != nil {
 		return 0

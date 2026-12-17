@@ -287,6 +287,46 @@ EOF
     [[ "$output" == *"SUDO_SINK_RECORDED=$logs/install.log"* ]] || { echo "$output"; return 1; }
 }
 
+@test "record_dry_run_cleanup_target skips an electron-updater cache with an active temp download" {
+    local updater_dir="$HOME/Library/Caches/orca-updater"
+    local partial="$updater_dir/pending/temp-Orca-1.4.310-arm64-mac.zip"
+    mkdir -p "$updater_dir/pending"
+    printf 'partial\n' > "$partial"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_MODE=1 \
+        updater_dir="$updater_dir" partial="$partial" \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/bin/clean.sh"
+export MOLE_DRY_RUN=1
+run_with_timeout() { shift; "$@"; }
+register_dry_run_cleanup_target() { :; }
+append_dry_run_cleanup_target() { echo "RECORDED=$1"; }
+lsof() {
+    case " $* " in
+        *" -p 1 "*) printf 'p1\nu0\n'; return 0 ;;
+        *) printf 'n%s\n' "$partial"; return 0 ;;
+    esac
+}
+rc_active=0
+record_dry_run_cleanup_target "$updater_dir" 1024 1 true || rc_active=$?
+printf 'ACTIVE_RC=%s\n' "$rc_active"
+
+command rm -f "$partial"
+printf 'finished\n' > "$updater_dir/pending/Orca-1.4.310-arm64-mac.zip"
+rc_finished=0
+record_dry_run_cleanup_target "$updater_dir" 1024 1 true || rc_finished=$?
+printf 'FINISHED_RC=%s\n' "$rc_finished"
+EOF
+    rm -rf "$updater_dir"
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"ACTIVE_RC=1"* ]] || return 1
+    [[ "$output" == *"FINISHED_RC=0"* ]] || return 1
+    [[ "$output" == *"RECORDED=$updater_dir"* ]]
+}
+
 @test "cleaners that record their own preview leave out an item another user owns" {
     # safe_find_delete stands in for the twenty cleaners that preview through
     # mole_record_user_sink_dry_run_target and remove through safe_remove: the
@@ -1210,6 +1250,117 @@ SCRIPT
     [[ "$output" != *"Skipped"* ]]
 }
 
+@test "mo clean sudo prompt strips bracketed-paste tail and preserves UTF-8 password under LC_ALL=C" {
+    run python3 - "$PROJECT_ROOT" "$HOME" << 'PY'
+import errno, fcntl, os, pty, select, subprocess, sys, termios, time, tty
+
+root, home = sys.argv[1], sys.argv[2]
+script = r'''
+set -euo pipefail
+source "$PROJECT_ROOT/bin/clean.sh"
+ensure_sudo_session() { echo "ENSURE_PLAIN"; return 1; }
+ensure_sudo_session_with_password() {
+    printf 'PW_HEX=%s\n' "$(printf '%s' "$1" | od -An -tx1 | tr -d ' \n')"
+    [[ "$1" == $'\xc3\xa9pass' ]]
+}
+drain_pending_input() { :; }
+prompt_for_system_clean
+printf '\nSYSTEM_CLEAN=%s\n' "$SYSTEM_CLEAN"
+'''
+
+def own_tty():
+    os.setsid()
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+master, slave = pty.openpty()
+try:
+    tty.setcbreak(slave)
+    os.write(master, b'\xc3\xa9pass\x1b[201~\r\n')
+    env = dict(os.environ, PROJECT_ROOT=root, HOME=home, TERM='xterm-256color')
+    proc = subprocess.Popen(
+        ['/bin/bash', '--noprofile', '--norc', '-c', script],
+        env=env, stdin=slave, stdout=slave, stderr=slave, preexec_fn=own_tty
+    )
+    os.close(slave)
+    slave = None
+    buf = bytearray()
+    deadline = time.monotonic() + 10
+    while select.select([master], [], [], max(0, deadline - time.monotonic()))[0]:
+        try:
+            chunk = os.read(master, 4096)
+        except OSError as exc:
+            if exc.errno == errno.EIO:
+                break
+            raise
+        if not chunk:
+            break
+        buf.extend(chunk)
+    proc.wait(timeout=5)
+    sys.stdout.write(buf.decode('utf-8', 'replace'))
+    sys.exit(proc.returncode)
+finally:
+    os.close(master)
+    if slave is not None:
+        os.close(slave)
+PY
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"PW_HEX=c3a970617373"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"ENSURE_PLAIN"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"SYSTEM_CLEAN=true"* ]] || { echo "$output"; return 1; }
+}
+
+@test "mo clean sudo prompt falls back to native sudo prompt when direct password fails" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" \
+        /bin/bash --noprofile --norc << 'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/clean.sh"
+
+ensure_sudo_session_with_password() {
+    echo "ENSURE_PASSWORD_FAILED"
+    return 1
+}
+ensure_sudo_session() {
+    echo "ENSURE_NATIVE_FALLBACK"
+    return 0
+}
+drain_pending_input() { :; }
+read_key() { echo "CHAR:x"; }
+read_clean_sudo_password_remainder() { printf -v "$1" '%s' "wrong"; }
+
+prompt_for_system_clean
+printf '\nSYSTEM_CLEAN=%s\n' "$SYSTEM_CLEAN"
+SCRIPT
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"ENSURE_PASSWORD_FAILED"* ]] || return 1
+    [[ "$output" == *"ENSURE_NATIVE_FALLBACK"* ]] || return 1
+    [[ "$output" == *"SYSTEM_CLEAN=true"* ]] || return 1
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" \
+        /bin/bash --noprofile --norc << 'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/clean.sh"
+
+ensure_sudo_session_with_password() { return 1; }
+ensure_sudo_session() {
+    echo "ENSURE_NATIVE_FALLBACK_FAILED"
+    return 1
+}
+drain_pending_input() { :; }
+read_key() { echo "CHAR:x"; }
+read_clean_sudo_password_remainder() { printf -v "$1" '%s' "wrong"; }
+
+prompt_for_system_clean
+printf '\nSYSTEM_CLEAN=%s\n' "$SYSTEM_CLEAN"
+SCRIPT
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"ENSURE_NATIVE_FALLBACK_FAILED"* ]] || return 1
+    [[ "$output" == *"Authentication failed"* ]] || return 1
+    [[ "$output" == *"SYSTEM_CLEAN=false"* ]]
+}
+
 @test "mo clean sudo prompt still skips on explicit Space (#1059)" {
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" \
         /bin/bash --noprofile --norc << 'SCRIPT'
@@ -1460,7 +1611,7 @@ PLIST
     test_home="$(mktemp -d "${BATS_TEST_TMPDIR}/clean-1282-home.XXXXXX")"
     mkdir -p "$test_home/.config/mole"
 
-    local explicit_cache="$test_home/Library/Containers/com.apple.mediaanalysisd/Data/Library/Caches"
+    local explicit_cache="$test_home/Library/Containers/com.apple.AppStore/Data/Library/Caches"
     local generic_cache="$test_home/Library/Containers/com.example.generic/Data/Library/Caches"
     local compiled_cache="$generic_cache/com.apple.e5rt.e5bundlecache"
     local whitelisted_cache="$test_home/Library/Containers/com.example.whitelisted/Data/Library/Caches"
@@ -1498,6 +1649,47 @@ PLIST
         grep -qF "$preview_total" || return 1
     # The box keeps two lines: the total and the file list.
     [[ "$output" != *"Categories:"* && "$output" != *"add protection rules"* ]] || return 1
+}
+
+@test "mo clean protects mediaanalysisd, SiriEntityCache, and Suggestions (#2504)" {
+    local test_home
+    test_home="$(mktemp -d "${BATS_TEST_TMPDIR}/clean-2504-home.XXXXXX")"
+    mkdir -p "$test_home/.config/mole"
+
+    local media_tmp="$test_home/Library/Containers/com.apple.mediaanalysisd/Data/tmp/Pissarro"
+    local media_cache="$test_home/Library/Containers/com.apple.mediaanalysisd/Data/Library/Caches/com.apple.VisualIntelligence"
+    local siri_cache="$test_home/Library/Caches/SiriEntityCache"
+    local suggestions_dir="$test_home/Library/Suggestions/Harvesting"
+    mkdir -p "$media_tmp" "$media_cache" "$siri_cache" "$suggestions_dir"
+    dd if=/dev/zero of="$media_tmp/state.bin" bs=1024 count=64 2> /dev/null
+    dd if=/dev/zero of="$media_cache/ocr.index" bs=1024 count=64 2> /dev/null
+    dd if=/dev/zero of="$siri_cache/entities.db" bs=1024 count=64 2> /dev/null
+    dd if=/dev/zero of="$suggestions_dir/harvest.kvcache" bs=1024 count=64 2> /dev/null
+
+    run env HOME="$test_home" PROJECT_ROOT="$PROJECT_ROOT" bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+should_protect_path "$HOME/Library/Containers/com.apple.mediaanalysisd/Data/tmp/Pissarro"
+should_protect_path "$HOME/Library/Containers/com.apple.mediaanalysisd/Data/Library/Caches/com.apple.VisualIntelligence"
+should_protect_path "$HOME/Library/Caches/SiriEntityCache"
+should_protect_path "$HOME/Library/Suggestions/Harvesting"
+EOF
+    [ "$status" -eq 0 ]
+
+    set_mock_sudo_uncached "$test_home"
+    set_mock_host_toolchains "$test_home"
+    run env HOME="$test_home" MOLE_TEST_MODE=0 MOLE_TEST_NO_AUTH=1 \
+        MOLE_TIMEOUT_MEDIUM_PROBE_SEC=30 \
+        PATH="$TEST_MOCK_BIN:$MOCK_TOOLCHAIN_BIN:$PATH" \
+        "$PROJECT_ROOT/mole" clean --dry-run
+    [ "$status" -eq 0 ]
+
+    local preview="$test_home/.config/mole/clean-list.txt"
+    if [[ -f "$preview" ]]; then
+        [[ "$(grep -cF "com.apple.mediaanalysisd" "$preview")" -eq 0 ]] || return 1
+        [[ "$(grep -cF "SiriEntityCache" "$preview")" -eq 0 ]] || return 1
+        [[ "$(grep -cF "Library/Suggestions" "$preview")" -eq 0 ]] || return 1
+    fi
 }
 
 @test "dry-run ledger keeps shell-timeout child candidates and unknown sizes" {

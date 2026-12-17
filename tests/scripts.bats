@@ -490,6 +490,105 @@ EOF
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
 }
 
+@test "Validation serial shard's extra files exist and are not sequential files" {
+    command -v python3 > /dev/null 2>&1 || skip "python3 not available"
+    run python3 - "$PROJECT_ROOT" <<'EOF'
+import re
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+workflow = (root / ".github/workflows/test.yml").read_text()
+serial = re.findall(r"^\s+SERIAL: (.+)$", workflow, re.M)
+also = re.findall(r"^\s+SERIAL_SHARD_ALSO: (.+)$", workflow, re.M)
+if len(serial) != 1 or len(also) != 1:
+    sys.exit(f"expected one SERIAL and one SERIAL_SHARD_ALSO line, got {serial!r} {also!r}")
+names = also[0].split()
+missing = sorted(n for n in names if not (root / "tests" / f"{n}.bats").is_file())
+if missing:
+    sys.exit(f"SERIAL_SHARD_ALSO names missing test files: {missing}")
+both = sorted(set(names) & set(serial[0].split()))
+if both:
+    sys.exit(f"SERIAL_SHARD_ALSO repeats sequential files: {both}")
+if '" $SERIAL $SERIAL_SHARD_ALSO "' not in workflow:
+    sys.exit("the shard split no longer routes SERIAL_SHARD_ALSO to the serial shard")
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "test runner lints test files in parallel and reports every failure in order" {
+    command -v shellcheck > /dev/null 2>&1 || skip "shellcheck not available"
+    local lint_script="$HOME/lint-test-files.sh"
+    python3 - "$PROJECT_ROOT/scripts/test.sh" "$lint_script" <<'PYTHON'
+from pathlib import Path
+import sys
+source = Path(sys.argv[1]).read_text()
+start = '\nlint_test_files() {'
+end = '\necho "1. Linting test scripts..."'
+assert source.count(start) == source.count(end) == 1
+Path(sys.argv[2]).write_text(start + source.split(start, 1)[1].split(end, 1)[0])
+PYTHON
+    local dir="$HOME/lint-fixtures"
+    mkdir -p "$dir"
+    local i
+    for i in 1 2 3 4 5 6; do
+        printf '#!/bin/bash\necho "clean %s"\n' "$i" > "$dir/clean_$i.sh"
+    done
+    # shellcheck disable=SC2016  # literal fixture bodies with the lint findings
+    printf '#!/bin/bash\necho $1\n' > "$dir/broken_a.sh"
+    # shellcheck disable=SC2016  # literal fixture bodies with the lint findings
+    printf '#!/bin/bash\nls $2\n' > "$dir/broken_b.sh"
+
+    run env LINT_SCRIPT="$lint_script" DIR="$dir" PROJECT_ROOT="$PROJECT_ROOT" STUB="$HOME" \
+        /bin/bash --noprofile --norc <<'SCRIPT'
+set -euo pipefail
+TEST_SYSTEM_STUB_DIR="$STUB/lint-run-clean"
+source "$LINT_SCRIPT"
+lint_test_files "$DIR"/clean_*.sh || exit 1
+echo "clean passed"
+TEST_SYSTEM_STUB_DIR="$STUB/lint-run-broken"
+rc=0
+lint_test_files "$DIR"/*.sh || rc=$?
+echo "broken rc=$rc"
+SCRIPT
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"clean passed"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"broken rc=1"* ]] || { echo "$output"; return 1; }
+    # shellcheck disable=SC2016  # the literal source lines shellcheck quotes back
+    [[ "$output" == *"broken_a.sh line 2"*'echo $1'* ]] || { echo "$output"; return 1; }
+    # shellcheck disable=SC2016  # the literal source lines shellcheck quotes back
+    [[ "$output" == *"broken_b.sh line 2"*'ls $2'* ]] || { echo "$output"; return 1; }
+}
+
+@test "MOLE_TEST_BATS_ONLY runs the Bats step alone and still fails a red Bats run" {
+    local stub="$HOME/bats-only-stubs"
+    local calls="$HOME/bats-only-calls.log"
+    mkdir -p "$stub"
+    local tool
+    for tool in shellcheck go; do
+        printf '#!/bin/bash\necho "%s $*" >> "%s"\nexit 0\n' "$tool" "$calls" > "$stub/$tool"
+    done
+    # shellcheck disable=SC2016  # the stub body expands when the stub runs
+    printf '#!/bin/bash\nif [[ "$1" == --help ]]; then echo "--formatter"; exit 0; fi\necho "bats $*" >> "%s"\nexit "${STUB_BATS_RC:-0}"\n' "$calls" > "$stub/bats"
+    chmod +x "$stub"/*
+
+    local rc
+    for rc in 0 1; do
+        : > "$calls"
+        run env PATH="$stub:$PATH" STUB_BATS_RC="$rc" MOLE_TEST_BATS_ONLY=1 TERM=dumb CI= GITHUB_ACTIONS= \
+            /bin/bash "$PROJECT_ROOT/scripts/test.sh" tests/core_common.bats
+        [ "$status" -eq "$rc" ] || { echo "rc=$rc: $output"; cat "$calls"; return 1; }
+        [[ "$output" == *"Skipped, MOLE_TEST_BATS_ONLY=1"* ]] || { echo "$output"; return 1; }
+        [[ "$output" == *"Steps 3-6 skipped"* ]] || { echo "$output"; return 1; }
+        [[ "$output" != *"Testing installation"* ]] || { echo "$output"; return 1; }
+        grep -q '^bats .*tests/core_common.bats' "$calls" || { cat "$calls"; return 1; }
+        if grep -q '^shellcheck \|^go ' "$calls"; then
+            cat "$calls"
+            return 1
+        fi
+    done
+}
+
 @test "release workflow keeps Homebrew distribution on official core only" {
     run grep -q 'update-homebrew-core:' "$PROJECT_ROOT/.github/workflows/release.yml"
     [ "$status" -eq 0 ]
@@ -953,4 +1052,112 @@ PYTHON
     [ "$status" -eq 0 ]
     run grep -F 'python3 scripts/audit_incidents.py' "$PROJECT_ROOT/.github/workflows/test.yml"
     [ "$status" -eq 0 ]
+}
+
+# Exercise the CI script without reading the host's installed applications.
+setup_bundle_audit() {
+    local root="$HOME/audit"
+    mkdir -p "$root/scripts" "$root/lib/core" "$root/system/Known.app/Contents" "$root/apps"
+    printf 'org.example.known\n' > "$root/system/Known.app/Contents/Info.plist"
+    cat > "$root/lib/core/common.sh" <<'EOF'
+SYSTEM_CRITICAL_BUNDLES=(org.example.known)
+DATA_PROTECTED_BUNDLES=(org.example.data)
+bundle_matches_pattern() { [[ "$1" == "$2" ]]; }
+plutil() { cat "$4"; }
+find() {
+    /usr/bin/find "$@" || return 1
+    [[ "$1" != system || "${FAIL_ENUMERATION:-0}" != 1 ]]
+}
+EOF
+    sed -e 's|/System/Applications|system|g' -e 's|/Applications|apps|g' \
+        "$PROJECT_ROOT/scripts/audit_bundle_drift.sh" > "$root/scripts/audit.sh"
+}
+
+@test "bundle drift audit distinguishes full coverage from a new system app" {
+    setup_bundle_audit
+    run /bin/bash "$HOME/audit/scripts/audit.sh"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"all system apps covered"* ]] || return 1
+
+    mkdir -p "$HOME/audit/system/New.app/Contents"
+    printf 'org.example.new\n' > "$HOME/audit/system/New.app/Contents/Info.plist"
+    run /bin/bash "$HOME/audit/scripts/audit.sh"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"org.example.new"* ]] || return 1
+}
+
+@test "bundle drift audit rejects incomplete system enumeration even after valid output" {
+    setup_bundle_audit
+    run env FAIL_ENUMERATION=1 /bin/bash "$HOME/audit/scripts/audit.sh"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"incomplete"* ]] || return 1
+    [[ "$output" != *"all system apps covered"* ]] || return 1
+}
+
+@test "bundle drift audit retains known drift when another system app has no readable identifier" {
+    setup_bundle_audit
+    mkdir -p "$HOME/audit/system/New.app/Contents" "$HOME/audit/system/Unknown.app/Contents"
+    printf 'org.example.new\n' > "$HOME/audit/system/New.app/Contents/Info.plist"
+    : > "$HOME/audit/system/Unknown.app/Contents/Info.plist"
+    run /bin/bash "$HOME/audit/scripts/audit.sh"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"incomplete"* ]] || return 1
+    [[ "$output" == *"org.example.new"* ]] || return 1
+}
+
+@test "bundle drift audit rejects a missing system plist but tolerates an optional app" {
+    setup_bundle_audit
+    mkdir -p "$HOME/audit/apps/Optional.app"
+    run /bin/bash "$HOME/audit/scripts/audit.sh"
+    [ "$status" -eq 0 ]
+    mkdir -p "$HOME/audit/system/Unknown.app"
+    run /bin/bash "$HOME/audit/scripts/audit.sh"
+    [ "$status" -eq 1 ]
+    [[ "$output" != *"all system apps covered"* ]] || return 1
+}
+
+@test "bundle audit workflow reports incomplete scans separately from confirmed drift" {
+    local workflow="$PROJECT_ROOT/.github/workflows/bundle_audit.yml"
+    local root="$HOME/workflow"
+    mkdir -p "$root/scripts" "$root/bin"
+    cd "$root"
+    awk '/^        run: \|/ {block++; active=1; next} /^      - name:/ {active=0} active && /^          / {sub(/^          /, ""); print > ("step" block)}' "$workflow"
+    grep -Fq "AUDIT_STATUS: \${{ steps.drift.outputs.status }}" "$workflow"
+    grep -Fq "steps.drift.outcome != 'success'" "$workflow"
+    sed -i.bak 's|/tmp/audit.txt|audit.txt|g' step1 step2
+    cat > scripts/audit_bundle_drift.sh <<'AUDIT'
+#!/bin/bash
+echo "report $RESULT"
+exit "$RESULT"
+AUDIT
+    printf '%s\n' '#!/bin/bash' 'echo 15.0' > bin/sw_vers
+    cat > bin/gh <<'MOCK'
+#!/bin/bash
+echo "$*" >> calls
+if [[ "$2" == list ]]; then echo "$EXISTING_NUMBER"; fi
+MOCK
+    chmod +x scripts/audit_bundle_drift.sh bin/*
+    export PATH="$root/bin:$PATH" GITHUB_OUTPUT="$root/outputs"
+    local result title
+    for result in 0 1 2; do
+        : > outputs
+        : > calls
+        run env RESULT="$result" bash -e step1
+        [ "$status" -eq "$result" ]
+        if [[ "$result" == 0 ]]; then
+            [ ! -s outputs ]
+            continue
+        fi
+        [ "$(cat outputs)" = "status=$result" ]
+        title="Bundle audit incomplete on macOS 15.0"
+        if [[ "$result" == 2 ]]; then title="Bundle drift on macOS 15.0"; fi
+        export AUDIT_STATUS="$result"
+        EXISTING_NUMBER="" bash -e step2
+        grep -Fq -- "--search $title in:title" calls
+        grep -Fq "issue create --title $title --label bundle-drift --body report $result" calls
+        : > calls
+        EXISTING_NUMBER=42 bash -e step2
+        grep -Fxq "issue comment 42 --body report $result" calls
+        ! grep -q "issue create" calls || return 1
+    done
 }

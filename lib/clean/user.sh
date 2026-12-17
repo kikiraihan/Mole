@@ -305,6 +305,59 @@ _user_cache_holds_socket() {
     return 0
 }
 
+# Batch-scan candidate user cache directories for shallow UNIX sockets in a single
+# find invocation so clean_user_essentials does not fork run_with_timeout + find
+# once per folder during batch filtering. Sets _MOLE_USER_CACHE_SOCKET_BATCH_READY
+# and _MOLE_USER_CACHE_SOCKET_MATCHES in the caller scope. On timeout or find
+# failure, leaves batch-ready false so _user_cache_delete_guard falls back to
+# per-directory probing; signals propagate immediately.
+_user_cache_batch_scan_sockets() {
+    _MOLE_USER_CACHE_SOCKET_BATCH_READY=false
+    _MOLE_USER_CACHE_SOCKET_MATCHES=$'\n'
+    local -a dir_targets=()
+    local candidate
+    for candidate in "$@"; do
+        if [[ -S "$candidate" ]]; then
+            _MOLE_USER_CACHE_SOCKET_MATCHES+="${candidate}"$'\n'
+        elif [[ -d "$candidate" && ! -L "$candidate" ]]; then
+            dir_targets+=("$candidate")
+        fi
+    done
+
+    if [[ ${#dir_targets[@]} -eq 0 ]]; then
+        _MOLE_USER_CACHE_SOCKET_BATCH_READY=true
+        return 0
+    fi
+
+    local sock_output="" find_rc=0
+    sock_output=$(run_with_timeout "${MOLE_TIMEOUT_MEDIUM_PROBE_SEC:-2}" \
+        "$FIND_BSD" "${dir_targets[@]}" -maxdepth 2 -type s -print 2> /dev/null) || find_rc=$?
+    if mole_rc_signal "$find_rc"; then
+        return "$find_rc"
+    fi
+    [[ $find_rc -eq 0 ]] || return 0
+
+    if [[ -n "$sock_output" ]]; then
+        local sock_path dir_target
+        while IFS= read -r sock_path; do
+            [[ -n "$sock_path" ]] || continue
+            for dir_target in "${dir_targets[@]}"; do
+                case "$sock_path" in
+                    "$dir_target" | "$dir_target"/*)
+                        if [[ "$_MOLE_USER_CACHE_SOCKET_MATCHES" != *$'\n'"$dir_target"$'\n'* ]]; then
+                            _MOLE_USER_CACHE_SOCKET_MATCHES+="${dir_target}"$'\n'
+                        fi
+                        break
+                        ;;
+                esac
+            done
+        done <<< "$sock_output"
+    fi
+
+    _MOLE_USER_CACHE_SOCKET_BATCH_READY=true
+    return 0
+}
+
 # Final-sink callback for User app cache removals: keep Deno/tool-home guards
 # and recheck shallow sockets after sizing before safe_remove unlinks.
 _user_cache_final_guard() {
@@ -327,13 +380,20 @@ _user_cache_delete_guard() {
     local candidate="${1:-}"
     _MOLE_SAFE_CLEAN_SKIP_PATH=""
     _user_cache_deno_delete_guard "$candidate" || return $?
-    local sock_rc=0
-    _user_cache_holds_socket "$candidate" || sock_rc=$?
-    if [[ $sock_rc -eq 0 ]]; then
-        _MOLE_SAFE_CLEAN_SKIP_PATH="$candidate"
-        return 1
-    elif mole_rc_signal "$sock_rc"; then
-        return "$sock_rc"
+    if [[ "${_MOLE_USER_CACHE_SOCKET_BATCH_READY:-false}" == "true" ]]; then
+        if [[ -S "$candidate" || "${_MOLE_USER_CACHE_SOCKET_MATCHES:-}" == *$'\n'"$candidate"$'\n'* ]]; then
+            _MOLE_SAFE_CLEAN_SKIP_PATH="$candidate"
+            return 1
+        fi
+    else
+        local sock_rc=0
+        _user_cache_holds_socket "$candidate" || sock_rc=$?
+        if [[ $sock_rc -eq 0 ]]; then
+            _MOLE_SAFE_CLEAN_SKIP_PATH="$candidate"
+            return 1
+        elif mole_rc_signal "$sock_rc"; then
+            return "$sock_rc"
+        fi
     fi
     _user_cache_root_held_by_singleton "$candidate" || return 0
     _MOLE_SAFE_CLEAN_SKIP_PATH="$candidate"
@@ -420,6 +480,10 @@ clean_user_essentials() {
     fi
     local -a user_cache_targets=()
     local user_cache_target
+    local caches_physical_root=""
+    if [[ -d "$HOME/Library/Caches" ]]; then
+        caches_physical_root=$(cd -P "$HOME/Library/Caches" 2> /dev/null && pwd -P) || caches_physical_root=""
+    fi
     if [[ "$deno_cache_root_valid" == "true" ]]; then
         for user_cache_target in "$HOME/Library/Caches"/*; do
             [[ -e "$user_cache_target" || -L "$user_cache_target" ]] || continue
@@ -450,9 +514,13 @@ clean_user_essentials() {
                 "$user_cache_target" | "$user_cache_target"/*) continue ;;
             esac
             local user_cache_physical_target=""
-            if [[ -d "$user_cache_target" ]]; then
-                user_cache_physical_target=$(cd -P "$user_cache_target" 2> /dev/null && pwd -P) ||
-                    user_cache_physical_target=""
+            if [[ -L "$user_cache_target" || -z "$caches_physical_root" ]]; then
+                if [[ -d "$user_cache_target" ]]; then
+                    user_cache_physical_target=$(cd -P "$user_cache_target" 2> /dev/null && pwd -P) ||
+                        user_cache_physical_target=""
+                fi
+            elif [[ -d "$user_cache_target" ]]; then
+                user_cache_physical_target="${caches_physical_root%/}/${user_cache_target##*/}"
             fi
             if _user_cache_overlaps_relocated_tool_home "$user_cache_target" "$user_cache_physical_target"; then
                 debug_log "User app cache: kept ${user_cache_target##*/}, holds relocated Rust tool home"
@@ -467,6 +535,14 @@ clean_user_essentials() {
         done
     fi
     if [[ ${#user_cache_targets[@]} -gt 0 ]]; then
+        local _MOLE_USER_CACHE_SOCKET_BATCH_READY=false
+        local _MOLE_USER_CACHE_SOCKET_MATCHES=$'\n'
+        local batch_sock_rc=0
+        _user_cache_batch_scan_sockets "${user_cache_targets[@]}" || batch_sock_rc=$?
+        if mole_rc_signal "$batch_sock_rc"; then
+            stop_section_spinner
+            return "$batch_sock_rc"
+        fi
         local user_cache_rc=0
         # Ask twice on purpose: safe_clean_guarded filters the batch, and the
         # sink guard re-asks after every other check, immediately before rm,
@@ -1456,7 +1532,8 @@ clean_app_caches() {
     # Do not clean ~/Library/Autosave Information by default: it can contain
     # recoverable user documents, not only disposable cache data.
     safe_clean ~/Library/IdentityCaches/* "Identity caches" || true
-    safe_clean ~/Library/Suggestions/* "Siri suggestions cache" || true
+    # Do not clean ~/Library/Suggestions: Siri Suggestions and Visual Intelligence
+    # keep active state here that macOS does not always rebuild cleanly (#2504).
     # Do not clean ~/Library/Calendars/Calendar Cache*: CalendarAgent keeps this
     # SQLite index open in the background. Deleting it while the daemon is
     # running can crash Calendar.app until logout/login (#1508). Apple treats
@@ -1473,8 +1550,9 @@ clean_app_caches() {
 
     # Sandboxed app caches
     _clean_wallpaper_renders || return $?
-    safe_clean ~/Library/Containers/com.apple.mediaanalysisd/Data/Library/Caches/* "Media analysis cache"
-    safe_clean ~/Library/Containers/com.apple.mediaanalysisd/Data/tmp/* "Media analysis temp files"
+    # Do not clean com.apple.mediaanalysisd (Data/Library/Caches or Data/tmp):
+    # wiping its temp/index state breaks macOS Visual Intelligence / Siri screen
+    # shortcut ("OCR models not yet compiled") until Siri is reset or macOS updates (#2504).
     safe_clean ~/Library/Containers/com.apple.AppStore/Data/Library/Caches/* "App Store cache"
     safe_clean ~/Library/Containers/com.apple.configurator.xpc.InternetService/Data/tmp/* "Apple Configurator temp files"
     safe_clean ~/Library/Containers/com.apple.wallpaper.extension.aerials/Data/tmp/* "Wallpaper aerials temp files"
